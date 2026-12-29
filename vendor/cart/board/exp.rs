@@ -1,0 +1,293 @@
+//! EXPERIMENTAL. Boards that nobody has described, as far as we could find: the wiki has a number
+//! and a name for them at most. What they do here is what another emulator does, FCEUmm:
+//! https://github.com/libretro/libretro-fceumm/tree/fb919fb/src/boards
+//! Its files were read for what each register selects, and nothing was copied from them.
+//!
+//! The specifications in `specs/Exp.antt` and in the file of each family there are proved of this code like
+//! all others.
+//! They say what ratnes does, and nothing here says that a cartridge does the same: UNPINNED, all of it.
+//! `ratnes info` prints `experimental: yes` for these images.
+//#![dialect(Rust)]
+
+use super::exp_latch::{ExpLatch, exp_latch_kind};
+use super::exp_mmc3::{ExpMmc3, exp_mmc3_kind};
+use super::exp_regs::{ExpRegs, exp_regs_kind};
+use super::exp_mmc1::{ExpMmc1, exp_mmc1_kind};
+use super::exp_vrc::{ExpVrc, exp_vrc_kind};
+use super::exp_lone::{ExpLone, exp_lone_kind};
+use super::exp_host::{ExpHost, exp_host_kind};
+use super::exp_onebus::{ExpOneBus, exp_onebus_kind};
+use super::{Arrangement, ciram_index};
+use crate::Mirroring;
+
+/// An experimental board, by the kind of chip that it is built around.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exp {
+    /// A latch, and at most a few registers beside it.
+    Latch(ExpLatch),
+    /// An MMC3 with a register beside it.
+    Mmc3(ExpMmc3),
+    /// A few plain registers.
+    Regs(ExpRegs),
+    /// An MMC1 with a register beside it, or a counter of resets.
+    Mmc1(ExpMmc1),
+    /// A VRC4 or VRC2 with something beside it.
+    Vrc(ExpVrc),
+    /// A register for each bank, and nothing in common.
+    Lone(ExpLone),
+    /// A large multicart that imitates the board of each game.
+    Host(ExpHost),
+    /// A console on one chip, whose CPU and PPU share one address space.
+    OneBus(ExpOneBus),
+}
+
+/// Horizontal mirroring if `on`, or vertical.
+pub fn split(on: bool) -> Arrangement
+/*    ensures sem { result ≡ specs.exp_split on }*/
+{
+    if on { Arrangement::Horizontal } else { Arrangement::Vertical }
+}
+
+/// One screen: the console's second KiB if `on`, or its first.
+pub fn single(on: bool) -> Arrangement
+/*    ensures sem { result ≡ specs.exp_single on }*/
+{
+    if on { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+}
+
+/// Nametables that the board leaves as the header has them.
+pub fn wired(header: Mirroring) -> Arrangement
+/*    ensures sem { result ≡ specs.exp_wired header }*/
+{
+    match header {
+        Mirroring::Horizontal => Arrangement::Horizontal,
+        Mirroring::Vertical => Arrangement::Vertical,
+        Mirroring::FourScreen => Arrangement::FourScreen,
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_board(mapper: u16, submapper: u8) -> Option<Exp>
+/*    ensures sem { result ≡ specs.exp_board mapper submapper }*/
+{
+    match exp_latch_kind(mapper, submapper) {
+        Some(kind) => Some(Exp::Latch(ExpLatch::new(kind))),
+        None => match exp_mmc3_kind(mapper, submapper) {
+            Some(kind) => Some(Exp::Mmc3(ExpMmc3::new(kind))),
+            None => match exp_regs_kind(mapper, submapper) {
+                Some(kind) => Some(Exp::Regs(ExpRegs::new(kind))),
+                None => match exp_mmc1_kind(mapper) {
+                    Some(kind) => Some(Exp::Mmc1(ExpMmc1::new(kind))),
+                    None => match exp_vrc_kind(mapper, submapper) {
+                        Some(kind) => Some(Exp::Vrc(ExpVrc::new(kind))),
+                        None => match exp_lone_kind(mapper) {
+                            Some(kind) => Some(Exp::Lone(ExpLone::new(kind))),
+                            None => match exp_host_kind(mapper) {
+                                Some(kind) => Some(Exp::Host(ExpHost::new(kind, submapper))),
+                                None => match exp_onebus_kind(mapper, submapper) {
+                                    Some(kind) => Some(Exp::OneBus(ExpOneBus::new(kind, submapper))),
+                                    None => None,
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+impl Exp {
+    /// What the image has beside the ROMs that every board has: whether 408's serial ROM is there.
+    pub fn fit(&mut self, misc_len: usize)
+/*        ensures sem { self.new ≡ specs.exp_fit self.old misc_len }*/
+    {
+        match self {
+            Exp::OneBus(b) => b.fit(misc_len >= 256),
+            _ => {}
+        }
+    }
+
+    pub fn reset(&mut self)
+/*        ensures sem { self.new ≡ specs.exp_reset self.old }*/
+    {
+        match self {
+            Exp::Latch(b) => b.reset(),
+            Exp::Mmc3(b) => b.reset(),
+            Exp::Regs(b) => b.reset(),
+            Exp::Mmc1(b) => b.reset(),
+            Exp::Vrc(b) => b.reset(),
+            Exp::Lone(b) => {},
+            Exp::Host(b) => b.reset(),
+            Exp::OneBus(b) => b.reset(),
+        }
+    }
+
+    /// `misc` is the image's miscellaneous ROM.
+    pub fn cpu_read(&self, prg: &[u8], misc: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.exp_cpu_read self.now prg.now misc.now prg_ram.now addr }*/
+    {
+        match self {
+            Exp::Latch(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::Mmc3(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::Regs(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::Mmc1(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::Vrc(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::Lone(b) => b.cpu_read(prg, misc, prg_ram, addr),
+            Exp::Host(b) => b.cpu_read(prg, prg_ram, addr),
+            Exp::OneBus(b) => b.cpu_read(prg, misc, prg_ram, addr),
+        }
+    }
+
+    /// After a read by the CPU.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.exp_cpu_read_ack self.old addr }*/
+    {
+        match self {
+            Exp::Lone(b) => b.cpu_read_ack(addr),
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.exp_cpu_write_board self.old prg.now prg_ram.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.exp_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        match self {
+            Exp::Latch(b) => b.cpu_write(prg, prg_ram, addr, data),
+            Exp::Mmc3(b) => b.cpu_write(prg_ram, addr, data),
+            Exp::Regs(b) => b.cpu_write(prg, prg_ram, addr, data),
+            Exp::Mmc1(b) => b.cpu_write(prg_ram, addr, data),
+            Exp::Vrc(b) => b.cpu_write(prg_ram, addr, data),
+            Exp::Lone(b) => b.cpu_write(prg_ram, addr, data),
+            Exp::Host(b) => b.cpu_write(prg_ram, addr, data),
+            Exp::OneBus(b) => b.cpu_write(prg_ram, addr, data),
+        }
+    }
+
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+/*        ensures sem { result ≡ specs.exp_arrangement self.now header }*/
+    {
+        match self {
+            Exp::Latch(b) => b.arrangement(header),
+            Exp::Mmc3(b) => b.arrangement(),
+            Exp::Regs(b) => b.arrangement(header),
+            Exp::Mmc1(b) => b.arrangement(),
+            Exp::Vrc(b) => b.arrangement(),
+            Exp::Lone(b) => b.arrangement(header),
+            Exp::Host(b) => b.arrangement(),
+            Exp::OneBus(b) => b.arrangement(),
+        }
+    }
+
+    /// Where a nametable address ($2000-$3EFF) falls in the console's 2 KiB.
+    pub fn ciram_index(&self, header: Mirroring, addr: u16) -> usize
+/*        ensures inside { result < 2048 }*/
+/*        ensures sem { result ≡ specs.exp_ciram_index self.now header addr }*/
+    {
+        match self {
+            Exp::Latch(b) => b.ciram_index(header, addr),
+            Exp::Mmc3(b) => ciram_index(b.arrangement(), addr),
+            Exp::Regs(b) => ciram_index(b.arrangement(header), addr),
+            Exp::Mmc1(b) => ciram_index(b.arrangement(), addr),
+            Exp::Vrc(b) => b.ciram_index(addr),
+            Exp::Lone(b) => ciram_index(b.arrangement(header), addr),
+            Exp::Host(b) => b.ciram_index(addr),
+            Exp::OneBus(b) => ciram_index(b.arrangement(), addr),
+        }
+    }
+
+    /// The board sees an address of the PPU's. An MMC3 counts lines with it, and the others do nothing.
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.exp_ppu_addr self.old addr }*/
+    {
+        match self {
+            Exp::Latch(_) | Exp::Regs(_) => {}
+            Exp::Mmc3(b) => b.ppu_addr(addr),
+            Exp::Mmc1(b) => b.ppu_addr(addr),
+            Exp::Vrc(b) => b.ppu_addr(addr),
+            Exp::Lone(b) => b.ppu_addr(addr),
+            Exp::Host(b) => b.ppu_addr(addr),
+            Exp::OneBus(b) => b.ppu_addr(addr),
+        }
+    }
+
+    /// One CPU cycle passes.
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.exp_cpu_clock self.old }*/
+    {
+        match self {
+            Exp::Latch(_) | Exp::Regs(_) => {}
+            Exp::Mmc3(b) => b.cpu_clock(),
+            Exp::Mmc1(b) => b.cpu_clock(),
+            Exp::Vrc(b) => b.cpu_clock(),
+            Exp::Lone(b) => b.cpu_clock(),
+            Exp::Host(b) => b.cpu_clock(),
+            Exp::OneBus(b) => b.cpu_clock(),
+        }
+    }
+
+    pub fn one_bus(&self) -> bool
+/*        ensures sem { result ≡ specs.exp_one_bus self.now }*/
+    {
+        match self {
+            Exp::OneBus(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.exp_irq self.now }*/
+    {
+        match self {
+            Exp::Latch(_) | Exp::Regs(_) => false,
+            Exp::Mmc3(b) => b.irq(),
+            Exp::Mmc1(b) => b.irq(),
+            Exp::Vrc(b) => b.irq(),
+            Exp::Lone(b) => b.irq(),
+            Exp::Host(b) => b.irq(),
+            Exp::OneBus(b) => b.irq(),
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+/*        ensures sem { result ≡ specs.exp_ppu_read_chr self.now chr.now chr_ram.now addr }*/
+    {
+        match self {
+            Exp::Latch(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Mmc3(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Regs(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Mmc1(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Vrc(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Lone(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::Host(b) => b.ppu_read_chr(chr, chr_ram, addr),
+            Exp::OneBus(b) => b.ppu_read_chr(chr, chr_ram, addr),
+        }
+    }
+
+    /// After a read by the PPU.
+    pub fn ppu_read_step(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.exp_ppu_read_step self.old addr }*/
+    {
+        match self {
+            Exp::Host(b) => b.ppu_read_step(addr),
+            Exp::OneBus(b) => b.ppu_read_step(addr),
+            _ => {}
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { chr_ram.new ≡ specs.exp_ppu_write_chr self.now chr.now chr_ram.old addr «data» }*/
+    {
+        match self {
+            Exp::Latch(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Mmc3(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Regs(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Mmc1(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Vrc(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Lone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::Host(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            Exp::OneBus(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        }
+    }
+}

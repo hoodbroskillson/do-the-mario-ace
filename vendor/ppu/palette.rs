@@ -1,0 +1,97 @@
+//! Palette RAM mirroring, greyscale masking, emphasis bit packing, and
+//! power-on presets.
+//!
+//! Reference:
+//! - https://www.nesdev.org/wiki/PPU_palettes
+//! - https://www.nesdev.org/wiki/PPU_power_up_state
+//#![dialect(Rust)]
+
+/// Preset initial contents of the 32-byte palette RAM (`$3F00-$3F1F`) at
+/// power-on. Real consoles power up with different palette contents, and the
+/// palette is unchanged on reset.
+///
+/// Reference: https://www.nesdev.org/wiki/PPU_power_up_state
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerOnPalette {
+    /// All zero bytes (ratnes default; keeps the default power-on state unchanged).
+    Zero,
+    /// Table measured on blargg's NTSC NES (`blargg_ppu_tests_2005.09.15b`).
+    BlarggNes,
+}
+
+/// All-zero power-on palette preset (default).
+pub const ZERO_POWER_ON_PALETTE: [u8; 32] = [0u8; 32];
+
+/// Power-on palette table measured on blargg's NTSC NES.
+///
+/// Sources:
+/// - `blargg_ppu_tests_2005.09.15b/source/power_up_palette.asm`
+/// - `blargg_ppu_tests_2005.09.15b/readme.txt`: "Reports whether initial values
+///   in palette at power-up match those that my NES has. These values are
+///   probably unique to my NES."
+/// - https://www.nesdev.org/wiki/PPU_power_up_state
+pub const BLARGG_NES_POWER_ON_PALETTE: [u8; 32] = [
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D,
+    0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14,
+    0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+];
+
+/// Returns the 32-byte power-on palette RAM contents for `preset`.
+pub fn power_on_palette_bytes(preset: PowerOnPalette) -> [u8; 32] {
+    match preset {
+        PowerOnPalette::Zero => ZERO_POWER_ON_PALETTE,
+        PowerOnPalette::BlarggNes => BLARGG_NES_POWER_ON_PALETTE,
+    }
+}
+
+/// Maps a preset id (`0` = `Zero`, `1` = `BlarggNes`) to a `PowerOnPalette`.
+pub fn power_on_palette_from_id(id: u8) -> Option<PowerOnPalette> {
+    match id {
+        0 => Some(PowerOnPalette::Zero),
+        1 => Some(PowerOnPalette::BlarggNes),
+        _ => None,
+    }
+}
+
+/// Maps a palette address ($3F00-$3FFF, or an index 0..32) to the 32-byte
+/// backing array with hardware mirroring of $3F10/$3F14/$3F18/$3F1C onto
+/// $3F00/$3F04/$3F08/$3F0C.
+pub fn mirror_index(addr: u16) -> usize
+/*    ensures { result < 32 }*/
+/*    ensures sem { result ≡ specs.mirror_index addr }*/
+{
+    let idx = (addr & 0x1F) as usize;
+    if idx == 0x10 || idx == 0x14 || idx == 0x18 || idx == 0x1C {
+        idx - 0x10
+    } else {
+        idx
+    }
+}
+
+/// Reads a 6-bit palette colour from `palette`, applying the greyscale mask
+/// (PPUMASK bit 0) when set.
+pub fn read_color(palette: &[u8; 32], addr: u16, mask: u8) -> u8
+/*    ensures { result < 64 }*/
+/*    ensures sem { result ≡ specs.read_color palette.now addr mask }*/
+{
+    grey(palette[mirror_index(addr)] & 0x3F, mask)
+}
+
+/// A colour as greyscale (PPUMASK bit 0) lets it through.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+pub fn grey(color: u8, mask: u8) -> u8
+/*    ensures small { (color < 64) → (result < 64) }*/
+/*    ensures sem { result ≡ specs.grey color mask }*/
+{
+    if mask & 0x01 != 0 { color & 0x30 } else { color }
+}
+
+/// Packs a 6-bit palette colour (bits 0-5) together with the three emphasis
+/// bits from PPUMASK bits 5-7 (shifted into bits 6-8).
+pub fn pack_pixel(color: u8, mask: u8) -> u16
+/*    ensures sem { result ≡ specs.pack_pixel color mask }*/
+{
+    let emphasis = ((mask & 0xE0) as u16) << 1;
+    emphasis | ((color & 0x3F) as u16)
+}

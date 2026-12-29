@@ -1,0 +1,522 @@
+//! Multicarts and other boards that choose whole games at once: a latch or two hold a 16 or
+//! 32 KiB PRG bank, an 8 KiB CHR bank and the mirroring, often on the address lines.
+//!
+//! Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN, for 015, 041, 046, 057,
+//! 058, 059, 060, 061, 062, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221, 225, 226,
+//! 227, 228, 229, 230, 231, 234, 242 and 255; 290 is https://www.nesdev.org/wiki/NES_2.0_Mapper_290.
+//!
+//! Not modelled: the speech chips of 177 and 178, 178's infrared sensor and solder pads, the
+//! microphone of 188 (silent, its buttons up).
+//#![dialect(Rust)]
+
+use super::{Arrangement, read_chr, write_chr};
+use crate::Mirroring;
+
+const CHR_8K: usize = 8192;
+
+/// How the registers are wired, named after the iNES mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MultiKind {
+    M15,
+    /// With a battery: games moved to this number, which write CHR RAM in every mode.
+    M15Open,
+    M41,
+    M46,
+    M57,
+    M58,
+    M59,
+    /// The reset button steps through its four games.
+    M60,
+    M61,
+    /// Submapper 1: 256 KiB of CHR ROM.
+    M61Wide,
+    M62,
+    M143,
+    M177,
+    M178,
+    M188,
+    M200,
+    /// Submapper 1: a bit less.
+    M200Small,
+    M201,
+    M202,
+    M203,
+    M212,
+    M221,
+    M225,
+    M226,
+    M227,
+    /// With a battery, or submapper 0: CHR RAM is never protected.
+    M227Open,
+    /// Submapper 1: solder pads.
+    M227Pads,
+    /// Submapper 2: inner bank 0 brings outer bank 0 with it.
+    M227Low,
+    M228,
+    M229,
+    /// The reset button changes between its two chips.
+    M230,
+    M231,
+    /// Its registers take what the bus carries, when the CPU reads as when it writes.
+    M234,
+    M242,
+    /// With a battery: CHR RAM is never protected.
+    M242Open,
+    /// With a second chip of 128 KiB, which is in place while A10 is low.
+    M242Two,
+    M290,
+}
+
+/// What the two 16 KiB halves of $8000-$FFFF show of the bank number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    /// 32 KiB: the bank's lowest bit is CPU A14.
+    Wide,
+    /// The bank in both halves.
+    Twice,
+    /// The bank, then the last of its eight.
+    Last,
+    /// The bank, then the first of its eight (188: the cartridge's own last).
+    Fixed,
+    /// The bank, then the one of the last two of its eight that its lowest bit says.
+    LastTwo,
+    /// The even one of the bank's pair, then the bank.
+    Pair,
+    /// One page of 8 KiB four times.
+    Page,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Multi {
+    pub kind: MultiKind,
+    /// 0 and 1: the address lines last latched, low byte first. 2: the byte last latched.
+    /// 3: a second register. 4 to 7: mapper 225's RAM; on other boards 7 is what the solder
+    /// pads or switches say. 178 has its four registers in 0 to 3; 60 has the game's number in
+    /// 2; 230 has in 3 which chip is in place, 0 for the first.
+    pub regs: [u8; 8],
+}
+
+fn kind_of_227(nes2: bool, submapper: u8, battery: bool) -> MultiKind
+/*    ensures sem { result ≡ specs.multi_kind_of_227 nes2 submapper battery }*/
+{
+    if !nes2 {
+        if battery { MultiKind::M227Open } else { MultiKind::M227 }
+    } else {
+        match submapper {
+            1 => MultiKind::M227Pads,
+            2 => MultiKind::M227Low,
+            _ => MultiKind::M227Open,
+        }
+    }
+}
+
+fn kind_of_242(battery: bool, prg_len: usize) -> MultiKind
+/*    ensures sem { result ≡ specs.multi_kind_of_242 battery prg_len }*/
+{
+    if prg_len > 524288 {
+        MultiKind::M242Two
+    } else if battery {
+        MultiKind::M242Open
+    } else {
+        MultiKind::M242
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn multi_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool, prg_len: usize) -> Option<MultiKind>
+/*    ensures sem { result ≡ specs.multi_kind mapper nes2 submapper battery prg_len }*/
+{
+    let first = nes2 && submapper == 1;
+    match mapper {
+        15 => if battery { Some(MultiKind::M15Open) } else { Some(MultiKind::M15) },
+        41 => Some(MultiKind::M41),
+        46 => Some(MultiKind::M46),
+        57 => Some(MultiKind::M57),
+        // 54, 129 and 301 are other names of 201, 58 and 242.
+        // https://www.nesdev.org/wiki/INES_Mapper_054
+        // https://www.nesdev.org/wiki/INES_Mapper_129
+        // https://www.nesdev.org/wiki/NES_2.0_Mapper_301
+        58 | 129 | 213 => Some(MultiKind::M58),
+        59 => Some(MultiKind::M59),
+        60 => Some(MultiKind::M60),
+        61 => if first { Some(MultiKind::M61Wide) } else { Some(MultiKind::M61) },
+        62 => Some(MultiKind::M62),
+        143 => Some(MultiKind::M143),
+        177 => Some(MultiKind::M177),
+        178 => Some(MultiKind::M178),
+        188 => Some(MultiKind::M188),
+        200 => if first { Some(MultiKind::M200Small) } else { Some(MultiKind::M200) },
+        54 | 201 => Some(MultiKind::M201),
+        202 => Some(MultiKind::M202),
+        203 => Some(MultiKind::M203),
+        212 => Some(MultiKind::M212),
+        221 => Some(MultiKind::M221),
+        225 | 255 => Some(MultiKind::M225),
+        226 => Some(MultiKind::M226),
+        227 => Some(kind_of_227(nes2, submapper, battery)),
+        228 => Some(MultiKind::M228),
+        229 => Some(MultiKind::M229),
+        230 => Some(MultiKind::M230),
+        231 => Some(MultiKind::M231),
+        234 => Some(MultiKind::M234),
+        242 | 301 => Some(kind_of_242(battery, prg_len)),
+        290 => Some(MultiKind::M290),
+        _ => None,
+    }
+}
+
+/// `wide` or the bank twice.
+fn wide_or_twice(wide: bool) -> Layout
+/*    ensures sem { result ≡ specs.multi_wide_or_twice wide }*/
+{
+    if wide { Layout::Wide } else { Layout::Twice }
+}
+
+impl Multi {
+    /// UNPINNED: the pages say of most of these latches that a reset or power-on clears them;
+    /// the others are given the same. So is which chip of 230 comes first.
+    pub fn new(kind: MultiKind) -> Multi
+/*        ensures sem { result ≡ specs.multi_new kind }*/
+    {
+        Multi { kind, regs: [0, 0, 0, 0, 0, 0, 0, 0] }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+/*        requires inside { index < 8 }*/
+/*        ensures sem { result ≡ specs.multi_reg self.now index }*/
+    {
+        self.regs[index]
+    }
+
+    /// Whether a reset clears the latches, by the page of each number.
+    fn hears_reset(&self) -> bool
+/*        ensures sem { result ≡ specs.multi_hears_reset self.now }*/
+    {
+        match self.kind {
+            MultiKind::M15 | MultiKind::M15Open | MultiKind::M41 | MultiKind::M59 | MultiKind::M226 => true,
+            MultiKind::M227 | MultiKind::M227Open | MultiKind::M227Pads | MultiKind::M227Low => true,
+            MultiKind::M228 | MultiKind::M234 => true,
+            MultiKind::M242 | MultiKind::M242Open | MultiKind::M242Two => true,
+            _ => false,
+        }
+    }
+
+    /// The console's reset. The solder pads stay as they are. For 228 the wiki has only the
+    /// games' word: they expect $00 to be written to $8000, which is the same.
+    pub fn reset(&mut self)
+/*        ensures sem { self.new ≡ specs.multi_reset self.old }*/
+    {
+        match self.kind {
+            MultiKind::M60 => self.regs[2] = ((self.reg(2) + 1) & 0x03) as u8,
+            // UNPINNED: that the bank goes back to 0. The page says only that the chip changes.
+            MultiKind::M230 => {
+                self.regs[2] = 0;
+                self.regs[3] = self.byte(3) ^ 0x01;
+            }
+            _ => if self.hears_reset() {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+                self.regs[2] = 0;
+                self.regs[3] = 0;
+            },
+        }
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+/*        requires inside { index < 8 }*/
+/*        ensures small { result < 256 }*/
+/*        ensures sem { result ≡ specs.multi_reg self.now index }*/
+    {
+        self.byte(index) as usize
+    }
+
+    /// The latched address lines, A0 to A14.
+    pub fn lines(&self) -> usize
+/*        ensures sem { result ≡ specs.multi_lines self.now }*/
+    {
+        self.reg(0) | (self.reg(1) << 8)
+    }
+
+    /// The 16 KiB bank number of the boards that latch the data lines.
+    fn data_bank(&self) -> usize
+/*        ensures sem { result ≡ specs.multi_data_bank self.now }*/
+    {
+        let first = self.reg(2);
+        let second = self.reg(3);
+        match self.kind {
+            MultiKind::M15 | MultiKind::M15Open => first & 0x3F,
+            MultiKind::M46 => ((second & 0x0F) << 2) | ((first & 0x01) << 1),
+            MultiKind::M57 => second >> 5,
+            MultiKind::M177 => (first & 0x1F) << 1,
+            MultiKind::M178 => (first << 3) | (self.reg(1) & 0x07),
+            // The images hold 128 KiB of the cartridge, then as much of the one plugged into it.
+            MultiKind::M188 => if (first & 0x10) != 0 { first & 0x07 } else { 8 + (first & 0x07) },
+            MultiKind::M203 => first >> 2,
+            MultiKind::M226 => (first & 0x1F) | ((first >> 2) & 0x20) | ((second & 0x01) << 6),
+            MultiKind::M60 => first & 0x03,
+            // 128 KiB of the first chip, then the second.
+            MultiKind::M230 => if (second & 0x01) == 0 { first & 0x07 } else { 8 + (first & 0x1F) },
+            // Bit 6 gives the lowest line to the second register; bit 5 is the second pair of ROMs.
+            MultiKind::M234 => {
+                let low = if (first & 0x40) == 0 { first & 0x01 } else { second & 0x01 };
+                ((first & 0x0E) | low) * 2 + (first & 0x20)
+            }
+            _ => 0,
+        }
+    }
+
+    /// 227 and 242, whose lowest bit is CPU A14 when A0 says so, and so 0 in the lower half.
+    fn bank_227(&self) -> usize
+/*        ensures sem { result ≡ specs.multi_bank_227 self.now }*/
+    {
+        let lines = self.lines();
+        let inner = if (lines & 0x01) != 0 { (lines >> 2) & 0x1E } else { (lines >> 2) & 0x1F };
+        match self.kind {
+            MultiKind::M242 | MultiKind::M242Open => inner,
+            MultiKind::M242Two => if (lines & 0x400) != 0 { inner } else { 32 + (inner & 0x07) },
+            _ => inner | ((lines >> 3) & 0x20),
+        }
+    }
+
+    /// The 16 KiB bank number.
+    pub fn bank(&self) -> usize
+/*        ensures sem { result ≡ specs.multi_bank self.now }*/
+    {
+        let lines = self.lines();
+        match self.kind {
+            MultiKind::M41 => (lines & 0x07) << 1,
+            MultiKind::M58 | MultiKind::M200Small | MultiKind::M212 => lines & 0x07,
+            MultiKind::M59 => (lines >> 4) & 0x07,
+            MultiKind::M61 | MultiKind::M61Wide => ((lines & 0x0F) << 1) | ((lines >> 5) & 0x01),
+            MultiKind::M62 => ((lines >> 8) & 0x3F) | (lines & 0x40),
+            MultiKind::M200 => lines & 0x0F,
+            MultiKind::M201 => (lines & 0xFF) << 1,
+            MultiKind::M202 => (lines >> 1) & 0x07,
+            MultiKind::M221 => ((lines >> 3) & 0x40) | ((lines & 0x1C) << 1) | (self.reg(2) & 0x07),
+            MultiKind::M225 => ((lines >> 6) & 0x3F) | ((lines >> 8) & 0x40),
+            MultiKind::M227 | MultiKind::M227Open | MultiKind::M227Pads => self.bank_227(),
+            MultiKind::M227Low | MultiKind::M242 => self.bank_227(),
+            MultiKind::M242Open | MultiKind::M242Two => self.bank_227(),
+            // Three chips answer to 0, 1 and 3, and lie in the image one after the other.
+            MultiKind::M228 => {
+                let chip = (lines >> 11) & 0x03;
+                ((lines >> 6) & 0x1F) | (if chip == 3 { 64 } else { chip << 5 })
+            }
+            MultiKind::M229 => lines & 0x1F,
+            MultiKind::M231 => (lines & 0x1E) | ((lines >> 5) & 0x01),
+            MultiKind::M290 => ((lines >> 10) & 0x1E) | ((lines >> 6) & 0x01),
+            _ => self.data_bank(),
+        }
+    }
+
+    /// The layouts of the boards that have more than two, or that latch data.
+    fn other_layout(&self) -> Layout
+/*        ensures sem { result ≡ specs.multi_other_layout self.now }*/
+    {
+        let lines = self.lines();
+        match self.kind {
+            MultiKind::M15 | MultiKind::M15Open => match lines & 0x03 {
+                0 => Layout::Wide,
+                1 => Layout::Last,
+                2 => Layout::Page,
+                _ => Layout::Twice,
+            },
+            MultiKind::M57 => wide_or_twice((self.reg(3) & 0x10) != 0),
+            MultiKind::M178 => match (self.reg(0) >> 1) & 0x03 {
+                0 => Layout::Wide,
+                1 => Layout::Last,
+                2 => Layout::Twice,
+                _ => Layout::LastTwo,
+            },
+            MultiKind::M188 => Layout::Fixed,
+            MultiKind::M221 => {
+                if (lines & 0x02) == 0 {
+                    Layout::Twice
+                } else if (lines & 0x100) == 0 {
+                    Layout::Wide
+                } else {
+                    Layout::Last
+                }
+            }
+            MultiKind::M226 => wide_or_twice((self.reg(2) & 0x20) == 0),
+            MultiKind::M231 => Layout::Pair,
+            MultiKind::M60 => Layout::Twice,
+            MultiKind::M230 => {
+                if (self.reg(3) & 0x01) == 0 { Layout::Last } else { wide_or_twice((self.reg(2) & 0x20) == 0) }
+            }
+            _ => Layout::Wide,
+        }
+    }
+
+    /// 227 and 242: A7, A0 and A9.
+    fn layout_227(&self) -> Layout
+/*        ensures sem { result ≡ specs.multi_layout_227 self.now }*/
+    {
+        let lines = self.lines();
+        if (lines & 0x80) != 0 {
+            wide_or_twice((lines & 0x01) != 0)
+        } else if (lines & 0x200) != 0 {
+            Layout::Last
+        } else {
+            Layout::Fixed
+        }
+    }
+
+    pub fn layout(&self) -> Layout
+/*        ensures sem { result ≡ specs.multi_layout self.now }*/
+    {
+        let lines = self.lines();
+        match self.kind {
+            MultiKind::M58 => wide_or_twice((lines & 0x40) == 0),
+            MultiKind::M59 | MultiKind::M290 => wide_or_twice((lines & 0x80) == 0),
+            MultiKind::M61 | MultiKind::M61Wide => wide_or_twice((lines & 0x10) == 0),
+            MultiKind::M62 | MultiKind::M228 => wide_or_twice((lines & 0x20) == 0),
+            MultiKind::M200 | MultiKind::M200Small | MultiKind::M203 => Layout::Twice,
+            MultiKind::M202 => wide_or_twice((lines & 0x09) == 0x09),
+            MultiKind::M212 => wide_or_twice((lines & 0x4000) != 0),
+            MultiKind::M225 => wide_or_twice((lines & 0x1000) == 0),
+            MultiKind::M227 | MultiKind::M227Open | MultiKind::M227Pads => self.layout_227(),
+            MultiKind::M227Low | MultiKind::M242 => self.layout_227(),
+            MultiKind::M242Open | MultiKind::M242Two => self.layout_227(),
+            // The page says that the first game has 32 KiB. UNPINNED: that bank 1 shows both of its halves too, as in
+            // the two emulators that the page has for its sources.
+            MultiKind::M229 => wide_or_twice((lines & 0x1E) == 0),
+            _ => self.other_layout(),
+        }
+    }
+
+    /// The upper half of `Layout::Fixed`; submapper 2 of 227 clears A17 and A18 too.
+    fn fixed_bank(&self, bank: usize) -> usize
+/*        ensures sem { result ≡ specs.multi_fixed_bank self.now bank }*/
+    {
+        match self.kind {
+            MultiKind::M188 => 7,
+            MultiKind::M227Low => bank & 0x20,
+            _ => bank - (bank & 0x07),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at `addr` ($8000-$FFFF).
+    pub fn page(&self, addr: u16) -> usize
+/*        ensures sem { result ≡ specs.multi_page self.now addr }*/
+    {
+        let bank = self.bank();
+        let upper = addr >= 0xC000;
+        let half = match self.layout() {
+            Layout::Wide => (bank - (bank & 0x01)) + (if upper { 1 } else { 0 }),
+            Layout::Last => if upper { bank | 0x07 } else { bank },
+            Layout::Fixed => if upper { self.fixed_bank(bank) } else { bank },
+            Layout::LastTwo => if upper { bank | 0x06 } else { bank },
+            Layout::Pair => if upper { bank } else { bank - (bank & 0x01) },
+            _ => bank,
+        };
+        let quarter = match self.layout() {
+            Layout::Page => self.reg(2) >> 7,
+            _ => ((addr as usize) >> 13) & 0x01,
+        };
+        // No board here has more than 11 lines of bank number.
+        (half & 0x7FF) * 2 + quarter
+    }
+
+    /// The 8 KiB CHR bank.
+    pub fn chr_bank(&self) -> usize
+/*        ensures sem { result ≡ specs.multi_chr_bank self.now }*/
+    {
+        let lines = self.lines();
+        let first = self.reg(2);
+        let second = self.reg(3);
+        match self.kind {
+            MultiKind::M41 => ((lines >> 1) & 0x0C) | (first & 0x03),
+            MultiKind::M46 => ((second >> 4) << 3) | ((first >> 4) & 0x07),
+            MultiKind::M57 => {
+                let low = if (first & 0x80) != 0 { second & 0x03 } else { first & 0x03 };
+                ((first >> 3) & 0x08) | (second & 0x04) | low
+            }
+            MultiKind::M58 => (lines >> 3) & 0x07,
+            MultiKind::M59 | MultiKind::M200Small | MultiKind::M212 => lines & 0x07,
+            MultiKind::M61 => (lines >> 8) & 0x0F,
+            MultiKind::M61Wide => ((lines >> 7) & 0x1E) | ((lines >> 6) & 0x01),
+            MultiKind::M62 => ((lines & 0x1F) << 2) | (first & 0x03),
+            MultiKind::M200 => lines & 0x0F,
+            MultiKind::M201 => lines & 0xFF,
+            MultiKind::M202 => (lines >> 1) & 0x07,
+            MultiKind::M203 => first & 0x03,
+            MultiKind::M225 => (lines & 0x3F) | ((lines >> 8) & 0x40),
+            MultiKind::M228 => ((lines & 0x0F) << 2) | (first & 0x03),
+            MultiKind::M229 => lines & 0x1F,
+            MultiKind::M290 => (lines & 0x07) | ((lines >> 5) & 0x18),
+            MultiKind::M60 => first & 0x03,
+            MultiKind::M234 => {
+                let line = if (first & 0x40) == 0 { (first & 0x01) << 2 } else { (second >> 4) & 0x04 };
+                ((first & 0x0E) << 2) + line + ((second >> 4) & 0x03) + ((first & 0x20) << 1)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether PPU A11 is the nametables' A10, on the boards that decide it.
+    fn horizontal(&self) -> bool
+/*        ensures sem { result ≡ specs.multi_horizontal self.now }*/
+    {
+        let lines = self.lines();
+        match self.kind {
+            MultiKind::M15 | MultiKind::M15Open => (self.reg(2) & 0x40) != 0,
+            MultiKind::M41 | MultiKind::M229 => (lines & 0x20) != 0,
+            MultiKind::M57 => (self.reg(3) & 0x08) != 0,
+            MultiKind::M58 | MultiKind::M61 | MultiKind::M61Wide => (lines & 0x80) != 0,
+            MultiKind::M62 | MultiKind::M231 => (lines & 0x80) != 0,
+            MultiKind::M59 | MultiKind::M200 | MultiKind::M212 => (lines & 0x08) != 0,
+            MultiKind::M177 | MultiKind::M188 => (self.reg(2) & 0x20) != 0,
+            MultiKind::M178 | MultiKind::M202 | MultiKind::M221 => (lines & 0x01) != 0,
+            MultiKind::M200Small => (lines & 0x04) != 0,
+            MultiKind::M225 | MultiKind::M228 => (lines & 0x2000) != 0,
+            MultiKind::M226 => (self.reg(2) & 0x40) == 0,
+            MultiKind::M290 => (lines & 0x400) != 0,
+            MultiKind::M230 => (self.reg(3) & 0x01) != 0 && (self.reg(2) & 0x40) == 0,
+            MultiKind::M234 => (self.reg(2) & 0x80) != 0,
+            // 227 and 242.
+            _ => (lines & 0x02) != 0,
+        }
+    }
+
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+/*        ensures sem { result ≡ specs.multi_arrangement self.now header }*/
+    {
+        match self.kind {
+            MultiKind::M46 | MultiKind::M60 | MultiKind::M143 | MultiKind::M201 | MultiKind::M203 => match header {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            },
+            _ => if self.horizontal() { Arrangement::Horizontal } else { Arrangement::Vertical },
+        }
+    }
+
+    /// Whether writes to CHR RAM are switched off.
+    pub fn chr_protected(&self) -> bool
+/*        ensures sem { result ≡ specs.multi_chr_protected self.now }*/
+    {
+        let lines = self.lines();
+        match self.kind {
+            MultiKind::M15 => (lines & 0x03) == 0 || (lines & 0x03) == 3,
+            MultiKind::M221 => (self.reg(2) & 0x08) != 0,
+            MultiKind::M227 | MultiKind::M227Pads | MultiKind::M227Low => (lines & 0x80) != 0,
+            MultiKind::M242 | MultiKind::M242Two => (lines & 0x80) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+/*        ensures sem { result ≡ specs.multi_ppu_read_chr self.now chr.now chr_ram.now addr }*/
+    {
+        read_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { chr_ram.new ≡ specs.multi_ppu_write_chr self.now chr.now chr_ram.old addr «data» }*/
+    {
+        if !self.chr_protected() {
+            write_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr, data);
+        }
+    }
+}

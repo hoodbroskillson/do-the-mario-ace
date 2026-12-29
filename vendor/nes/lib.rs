@@ -1,0 +1,1336 @@
+#![feature(portable_simd)]
+//! The console: clocks, bus decoding, open bus, RAM, controller ports, and
+//! `cycle`, the step function that everything else is defined by.
+//!
+//! No IO here. See docs/design.md.
+//#![dialect(Rust)]
+//#![targets("x86_64-linux")]
+//#![total]
+
+pub mod clock;
+pub mod dma;
+pub mod ports;
+pub mod state;
+pub mod vaus;
+pub mod vs;
+pub mod vt;
+pub mod watch;
+
+pub use state::{FORMAT_VERSION, StateError};
+
+use apu::{Apu, Levels};
+use cart::{Cart, CartError, Region, Rom};
+use clock::{Clock, Timing};
+use cpu::{Cpu, Lines};
+use dma::{BusOwner, Dma};
+use ports::Ports;
+pub use ppu::Chip;
+use ppu::{Ppu, Video};
+
+/// What RAM holds as power is applied. Hardware leaves this to chance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamInit {
+    /// Every byte the same.
+    Fill(u8),
+    /// Four bytes of $00 then four of $FF, repeating.
+    Stripes,
+}
+
+/// Everything that real consoles leave to chance, as explicit parameters.
+/// See docs/nondeterminism.md before adding a field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerOn {
+    pub ram: RamInit,
+    /// The phase between the CPU's and the PPU's clock dividers.
+    pub alignment: u8,
+    /// The constant that the unstable opcode ANE ($8B) ORs into A before its
+    /// ANDs. It depends on the chip and on its temperature.
+    /// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+    pub ane_magic: u8,
+    /// The same for LXA ($AB).
+    pub lxa_magic: u8,
+    /// Whether an implicit DMC stop in the same APU cycle as a load DMA
+    /// triggers an unexpected 4-cycle reload DMA (post-mid-1990 RP2A03G/H =
+    /// true; earlier revisions = false).
+    /// https://www.nesdev.org/wiki/DMA
+    pub unexpected_dmc_reload: bool,
+    /// Whether the CPU's first cycle is a GET cycle (the first half of an
+    /// APU cycle) rather than a PUT cycle. "At power-on, whether the first
+    /// CPU cycle is get or put is random." See `Apu::power_on_with_phase`.
+    /// https://www.nesdev.org/wiki/DMA
+    pub get_first: bool,
+    /// Whole PPU dots by which the PPU leads the CPU at power-on, on top of
+    /// `alignment`'s phase within one dot and of the six dots that pass while
+    /// the CPU comes out of reset (`clock::RELEASE_LEAD`). Reduced as
+    /// `clock::lead_dots` says: 0 to 2 on NTSC and Dendy, 0 to 3 on PAL.
+    /// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+    pub dot_offset: u8,
+}
+
+impl PowerOn {
+    pub fn default() -> PowerOn {
+        // lxa_magic: with $FF, blargg's instr_test-v5 (03-immediate, all_instrs)
+        // passes; with $EE, the value in the recorded per-cycle traces, it
+        // fails. ane_magic: UNPINNED on a console (no test ROM runs ANE); $EE
+        // is the value in the traces.
+        // unexpected_dmc_reload: true matches post-mid-1990 RP2A03G/H chips
+        // (AccuracyCoin Implicit Abort Behavior 1).
+        // get_first and dot_offset: false and 0 are not measured to be the
+        // commonest; a console picks one at random.
+        PowerOn {
+            ram: RamInit::Fill(0),
+            alignment: 0,
+            ane_magic: 0xEE,
+            lxa_magic: 0xFF,
+            unexpected_dmc_reload: true,
+            get_first: false,
+            dot_offset: 0,
+        }
+    }
+}
+
+/// The PPU as the CPU's first cycle begins: its power-on state with its dot
+/// counter `clock::lead_dots` dots into the top scanline. "The PPU comes out
+/// of power and reset at the top of the picture."
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+pub fn ppu_power_on_ahead(region: Region, dot_offset: u8) -> Ppu
+/*    ensures sem { result ≡ specs.ppu_power_on_ahead region dot_offset }*/
+{
+    let mut ppu = Ppu::power_on(region);
+    ppu.dot = clock::lead_dots(clock::timing(region), dot_offset);
+    ppu.restart_dot = ppu.dot as u8;
+    ppu
+}
+
+/// What the outside world does during one CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Input {
+    /// The buttons held on each controller: A, B, Select, Start, Up, Down,
+    /// Left, Right from bit 0.
+    pub pads: [u8; 2],
+    /// Whether the reset button is held.
+    pub reset: bool,
+}
+
+impl Input {
+    pub fn none() -> Input {
+        Input { pads: [0, 0], reset: false }
+    }
+}
+
+/// What leaves the machine. It is never read back, so it is not state.
+pub struct Output {
+    pub video: Video,
+    /// One entry per CPU cycle, if `want_audio`. The host drains it.
+    pub audio: Vec<Levels>,
+    pub want_audio: bool,
+}
+
+impl Output {
+    pub fn new() -> Output {
+        Output { video: Video::new(), audio: Vec::new(), want_audio: false }
+    }
+}
+
+/// What is wired to the console for a CPU cycle beside a home console's own parts, for
+/// `Nes::cycle_lines`. All zero is a home console with standard controllers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wires {
+    /// A word for each controller port. Bits 1-4 are the levels that a device puts on D1-D4, and
+    /// bit 0 (`UNPLUGGED`) says that the port has no standard controller, whose place the device
+    /// took. https://www.nesdev.org/wiki/Controller_port_pinout
+    /// D5-D7 are not wired to a home console's ports, but the Vs. System's panel drives them:
+    /// with `DRIVEN`, bits 1-7 are the levels on D1-D7, and D0 is the stick's.
+    /// https://www.nesdev.org/wiki/Vs._System#Registers
+    pub ports: [u16; 2],
+    /// Not 0 (`SWAPPED`) for a PPU of the 2C05 kind, which has PPUCTRL at $2001 and PPUMASK at
+    /// $2000. Bits 0-5 are what it drives on the open bits of PPUSTATUS. `ONE_BUS` is another console's.
+    /// https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+    pub ppu: u8,
+    /// Whether something outside the console holds /IRQ low.
+    pub irq: bool,
+    /// Whether the pads see /OE only while M2 is high, as in the first Famicoms: `Ports::end_cycle`.
+    pub gated: bool,
+}
+
+impl Wires {
+    /// Levels on the controller ports, and nothing else.
+    pub fn on_ports(ports: [u16; 2]) -> Wires {
+        Wires { ports, ppu: 0, irq: false, gated: false }
+    }
+}
+
+/// In `Wires::ppu`: a 2C05.
+pub const SWAPPED: u8 = 0x80;
+
+/// `Wires::ppu` for a console on one chip that has bank registers from $2010 to $201F (`vt.rt`).
+pub const ONE_BUS: u8 = 0x40;
+
+/// In `Wires::ports`: no standard controller on this port.
+pub const UNPLUGGED: u16 = 0x01;
+
+/// In `Wires::ports`: something drives all of D1-D7.
+pub const DRIVEN: u16 = 0x100;
+
+/// A byte read from a port, with the port's `line` (see `Wires::ports`) on it.
+fn with_line(line: u16, value: u8) -> u8
+/*    ensures sem { result ≡ specs.with_line line value }*/
+{
+    if line & DRIVEN != 0 {
+        return (value & 0x01) | (line & 0xFE) as u8;
+    }
+    let rest = if line & UNPLUGGED == 0 { value } else { value & 0xFE };
+    rest | (line & 0x1E) as u8
+}
+
+/// Where a CPU write to `addr` lands: a 2C05 has its first two registers the other way round.
+/// (A cartridge that watches these addresses, as the MMC5 does, would see the exchanged one. No
+/// Vs. System board has one.) https://www.nesdev.org/wiki/Vs._System#Registers
+/// A console with its bank registers from $2010 to $201F hands those to the board, at $4F10.
+fn wired_register(addr: u16, ppu: u8) -> u16
+/*    ensures sem { result ≡ specs.wired_register addr ppu }*/
+/*    ensures low { (result ≡ addr) ⊎ (8192 ≤ result) }*/
+{
+    if ppu == 0 || addr < 0x2000 || addr >= 0x4000 {
+        return addr;
+    }
+    if ppu == ONE_BUS {
+        return if addr & 0xFFF0 == 0x2010 { 0x4F10 + (addr & 0x000F) } else { addr };
+    }
+    if addr & 7 == 0 {
+        0x2001
+    } else if addr & 7 == 1 {
+        0x2000
+    } else {
+        addr
+    }
+}
+
+/// Whether an open-drain line is low, which either end can pull down.
+fn pulled(outside: bool, own: bool) -> bool
+/*    ensures sem { result ≡ specs.pulled outside own }*/
+{
+    outside || own
+}
+
+/// A byte that has PPUSTATUS on it, with what a 2C05 drives on the bits that other PPUs leave
+/// open. https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+fn with_identifier(ppu: u8, value: u8) -> u8
+/*    ensures sem { result ≡ specs.with_identifier ppu value }*/
+{
+    if ppu == 0 || ppu == ONE_BUS { value } else { (value & 0xE0) | (ppu & 0x3F) }
+}
+
+/// Where a CPU address below $2000 lands in the console's 2 KiB of RAM, which
+/// repeats four times there. Proved, not only tested: it never panics, and
+/// the index it returns is the address modulo the size of the RAM, so it is
+/// always inside it.
+//#[total]
+pub fn ram_index(addr: u16) -> usize
+/*    ensures mirrors { result ≡ addr % 2048 }*/
+/*    ensures inside { result < 2048 }*/
+{
+    (addr % 2048) as usize
+}
+
+/// Monotonic host-facing counters ("how long this took"). The machine's
+/// transition logic never reads these, and `Nes::key` omits them so that two
+/// states differing only in elapsed time share the same search key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Counters {
+    /// Master clocks elapsed since power-on.
+    pub master: u64,
+    /// CPU cycles completed since power-on.
+    pub cycles: u64,
+    /// PPU frames completed since power-on.
+    pub frames: u64,
+    /// Starts of vertical blank since power-on.
+    pub vblanks: u64,
+}
+
+impl Counters {
+    pub fn zero() -> Counters
+/*        ensures sem { result ≡ record { master = 0; cycles = 0; frames = 0; vblanks = 0 } }*/
+    {
+        Counters { master: 0, cycles: 0, frames: 0, vblanks: 0 }
+    }
+}
+
+/// The whole machine. A savestate is this value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Nes {
+    pub region: Region,
+    pub clock: Clock,
+    pub counters: Counters,
+    pub cpu: Cpu,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    pub cart: Cart,
+    pub ram: [u8; 2048],
+    /// The last byte on the CPU's external data bus, which is what an undriven
+    /// external read returns.
+    pub bus: u8,
+    /// The last byte on the 2A03's internal data bus, which drives bit 5 on
+    /// reads from $4015. Updated by CPU reads/writes (including $4015 reads),
+    /// not by DMA accesses.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior
+    pub internal_bus: u8,
+    pub ports: Ports,
+    pub dma: Dma,
+    /// Whether reset was held on the previous cycle, to find its edge.
+    pub reset_held: bool,
+}
+
+impl Nes {
+    /// The machine as power is applied with `rom` in the slot.
+    pub fn power_on(rom: Rom, config: PowerOn) -> Result<Nes, CartError>
+/*        ensures ok_state {
+            elim result [
+                Ok nes ↦
+                    (nes.region ≡ rom.header.region)
+                    × (nes.clock ≡ specs.clock_power_on (specs.timing_spec rom.header.region) config.alignment)
+                    × (specs.ppu_div rom.header.region ≤ nes.clock.ppu_wait)
+                    × (nes.clock.ppu_wait ≤ specs.ppu_div rom.header.region * 2 - 1)
+                    × (nes.counters ≡ record { master = 0; cycles = 0; frames = 0; vblanks = 0 })
+                    × (nes.ppu ≡ specs.ppu_power_on_ahead rom.header.region config.dot_offset)
+                    × (nes.apu ≡ specs.apu_power_on_phase (specs.is_pal rom.header.region) false config.get_first)
+                    × (nes.ports ≡ specs.ports_power_on)
+                    × (nes.dma ≡ record specs.dma_power_on { unexpected_dmc_reload = config.unexpected_dmc_reload })
+                    × (nes.bus ≡ 0)
+                    × (nes.internal_bus ≡ 0)
+                    × (nes.reset_held ≡ false)
+                    × (nes.cpu.ane_const ≡ config.ane_magic)
+                    × (nes.cpu.lxa_const ≡ config.lxa_magic)
+                    × (bit_and nes.cpu.p 48 ≡ 32)
+                    × (length nes.ram ≡ 2048)
+                    × (specs.is_ram_fill_zero config.ram ≡ true → nes.ram ≡ specs.zero_ram)
+                | Err _ ↦ ⊤
+            ]
+        }*/
+/*        ensures devices {
+            elim result [
+                Ok nes ↦
+                    (nes.cpu ≡ record specs.cpu_power_on {
+                        ane_const = config.ane_magic; lxa_const = config.lxa_magic
+                    })
+                    × (specs.cart_new rom ≡ Ok nes.cart)
+                | Err _ ↦ ⊤
+            ]
+        }*/
+    {
+        let region = rom.header.region;
+        let cart = match Cart::new(rom) {
+            Ok(cart) => cart,
+            Err(error) => return Err(error),
+        };
+        let mut ram = [0u8; 2048];
+        match config.ram {
+            RamInit::Fill(value) => {
+                if value != 0 {
+                    for byte in ram.iter_mut() {
+                        *byte = value;
+                    }
+                }
+            }
+            RamInit::Stripes => {
+                for (at, byte) in ram.iter_mut().enumerate() {
+                    *byte = if at & 4 != 0 { 0xFF } else { 0x00 };
+                }
+            }
+        }
+        let mut cpu = Cpu::power_on();
+        cpu.ane_const = config.ane_magic;
+        cpu.lxa_const = config.lxa_magic;
+        let mut dma = Dma::power_on();
+        dma.unexpected_dmc_reload = config.unexpected_dmc_reload;
+        let pal = match region {
+            Region::Pal => true,
+            _ => false,
+        };
+        Ok(Nes {
+            region,
+            clock: Clock::power_on(clock::timing(region), config.alignment),
+            counters: Counters::zero(),
+            cpu,
+            ppu: ppu_power_on_ahead(region, config.dot_offset),
+            apu: Apu::power_on_with_phase(pal, false, config.get_first),
+            cart,
+            ram,
+            bus: 0,
+            internal_bus: 0,
+            ports: Ports::power_on(),
+            dma,
+            reset_held: false,
+        })
+    }
+
+    /// Writes the full canonical savestate (every field except the ROM image)
+    /// to `out`.
+    pub fn save(&self, out: &mut Vec<u8>) {
+        state::save(self, out);
+    }
+
+    /// Reads a canonical savestate back for `rom`, validating format version,
+    /// section framing, bounds, and machine invariants.
+    pub fn load(rom: Rom, bytes: &[u8]) -> Result<Nes, StateError> {
+        state::load(rom, bytes)
+    }
+
+    /// Reads a canonical savestate into an existing machine with the same ROM,
+    /// without copying the ROM image. On error, `self` is left unchanged.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        state::restore(self, bytes)
+    }
+
+    /// Sets which of the PPU's dots a reset leaves in step with the CPU (`Ppu::restart_dot`):
+    /// `dot_offset` counts as `PowerOn::dot_offset` does. Without this call a reset leaves the two
+    /// as power-on did.
+    pub fn set_reset_dot_offset(&mut self, dot_offset: u8) {
+        self.ppu.restart_dot = clock::lead_dots(clock::timing(self.region), dot_offset) as u8;
+    }
+
+    /// Writes the canonical search key (the bytes that determine all future
+    /// behaviour, omitting `Counters`, legacy host-facing counters, and
+    /// power-on parameters that can no longer matter) to `out`.
+    pub fn key(&self, out: &mut Vec<u8>) {
+        state::key(self, out);
+    }
+
+    /// One CPU cycle: one bus access, with every other chip advanced through
+    /// the same stretch of the master clock. This is the step function.
+    pub fn cycle(&mut self, input: Input, out: &mut Output)
+/*        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures ram_frame { specs.ram_cycle_frame self.old self.new }*/
+/*        ensures cycle_sem { specs.nes_cycle_post self.old self.new out.old out.new input }*/
+/*        ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }*/
+/*        ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }*/
+/*        ensures reset_held_is { self.new.reset_held ≡ input.reset }*/
+/*        ensures wait_step {
+            ((specs.cpu_div self.old.region < self.old.clock.ppu_wait) → (self.new.clock.ppu_wait ≡ self.old.clock.ppu_wait - specs.cpu_div self.old.region))
+            × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (1 ≤ self.new.clock.ppu_wait) × (self.new.clock.ppu_wait ≤ specs.ppu_div self.old.region))
+        }*/
+/*        ensures bounded {
+            specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                < specs.frame_dots self.new.ppu.region
+        }*/
+/*        ensures progress {
+            (specs.reset_edge self.old input ≡ false) →
+            (¬ (self.new.counters.vblanks ≡ self.old.counters.vblanks))
+            ⊎ ((self.new.counters.vblanks ≡ self.old.counters.vblanks)
+                × (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot ≤ specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)
+                × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)))
+        }*/
+    {
+        self.cycle_lines(input, Wires { ports: [0, 0], ppu: 0, irq: false, gated: false }, out);
+    }
+
+    /// `cycle`, with something more on the console's lines than standard controllers.
+    pub fn cycle_lines(&mut self, input: Input, lines: Wires, out: &mut Output)
+/*        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures ram_frame { specs.ram_cycle_frame self.old self.new }*/
+/*        ensures cycle_sem { specs.nes_cycle_lines_post self.old self.new out.old out.new input lines }*/
+/*        ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }*/
+/*        ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }*/
+/*        ensures reset_held_is { self.new.reset_held ≡ input.reset }*/
+/*        ensures wait_step {
+            ((specs.cpu_div self.old.region < self.old.clock.ppu_wait) → (self.new.clock.ppu_wait ≡ self.old.clock.ppu_wait - specs.cpu_div self.old.region))
+            × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (1 ≤ self.new.clock.ppu_wait) × (self.new.clock.ppu_wait ≤ specs.ppu_div self.old.region))
+        }*/
+/*        ensures bounded {
+            specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                < specs.frame_dots self.new.ppu.region
+        }*/
+/*        ensures progress {
+            (specs.reset_edge self.old input ≡ false) →
+            (¬ (self.new.counters.vblanks ≡ self.old.counters.vblanks))
+            ⊎ ((self.new.counters.vblanks ≡ self.old.counters.vblanks)
+                × (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot ≤ specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)
+                × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)))
+        }*/
+    {
+        let timing = clock::timing(self.region);
+        let irq_found = self.apu.irq();
+
+        // 1. Who drives the bus: the CPU, or the DMA unit if it halted the CPU.
+        let pins = self.cpu.pins();
+        let owner = self.dma.step(pins.write, self.apu.odd_cycle);
+
+        // 2-4. The access, with the PPU run up to it and then to the cycle's end.
+        let blank = self.ppu.blank_line();
+        let renders = self.ppu.renders();
+        let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
+        let status_read = is_ppu_status_read(self.region, owner, pins.write, pins.addr);
+        self.run_ppu(at, out);
+        let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
+        let again = self.takes_again(timing, owner, pins.write, pins.addr);
+        // The CPU samples the lines that the PPU and the cartridge drive
+        // before the cycle's last master clocks: see `Timing::lines_at`.
+        let ends = self.ppu.vblank_ends_next();
+        let sample = lines_moment(timing, status_read, ends, at);
+        self.run_ppu(sample, out);
+        // What the CPU takes is what the PPU drives by then.
+        data = self.settle_read(owner, data, lines.ppu, status_read, again);
+        let nmi = self.ppu.nmi();
+        let cart_irq = self.cart.irq();
+        self.run_ppu(timing.cpu_div, out);
+        self.clock.ppu_wait -= timing.cpu_div;
+        self.counters.master = self.counters.master.wrapping_add(timing.cpu_div);
+        self.counters.cycles = self.counters.cycles.wrapping_add(1);
+
+        // 5. The chips that run once per CPU cycle.
+        // Sample APU IRQ before advancing the APU clock: on the 2A03 the CPU
+        // polls /IRQ on the same boundary as a $4015 read, so an IRQ flag
+        // raised during this cycle is seen on the following cycle.
+        // https://www.nesdev.org/wiki/CPU_interrupts
+        let own_irq = self.irq_seen(owner, irq_found) || cart_irq;
+        let irq = pulled(lines.irq, own_irq);
+        let dmc_before = self.apu.dmc_request();
+        let buf_before = self.apu.dmc.sample_buffer.is_some();
+        let bits_before = self.apu.dmc.bits_remaining;
+        self.ports.end_cycle(lines.gated, self.apu.odd_cycle, input.pads);
+        self.apu.clock();
+        self.update_dmc_after_apu(dmc_before, buf_before, bits_before);
+        self.cart.cpu_clock();
+        if out.want_audio {
+            out.audio.push(self.apu.levels());
+        }
+
+        // 6. The CPU finishes its cycle with the lines as they stand.
+        if input.reset && !self.reset_held {
+            // The console that wires its reset to the PPU, the front-loading NES, is also the
+            // one with a lockout chip. https://www.nesdev.org/wiki/CIC_lockout_chip
+            let lockout = self.ppu.reset_wired;
+            self.ppu.reset();
+            self.apu.reset();
+            self.dma.reset();
+            self.cart.reset(lockout);
+        }
+        self.reset_held = input.reset;
+        let cpu_lines = Lines {
+            irq,
+            nmi,
+            rdy: match owner {
+                BusOwner::Cpu => true,
+                _ => false,
+            },
+            reset: input.reset,
+        };
+        self.cpu.clock(data, cpu_lines);
+    }
+
+    /// One CPU cycle in which `/RST` stays low after the `cycle` that saw it fall. That cycle has
+    /// put the CPU at the start of its reset sequence; here it stands still, and the next `cycle`
+    /// goes on with the sequence. "When low, holds CPU in reset state, during which all CPU pins
+    /// (except pin 2) are in high impedance state": there is no M2 either, so the cartridge's
+    /// counters of CPU cycles stand as well.
+    /// https://www.nesdev.org/wiki/CPU_pinout
+    ///
+    /// A console that wires its reset to the PPU holds that too. "Famicom ties this signal directly
+    /// to the +5V rail, which is why the screen does not clear as you hold down the reset button":
+    /// there the PPU goes on with the picture.
+    /// https://www.nesdev.org/wiki/PPU_pinout
+    ///
+    /// UNPINNED: that the APU's half of a cycle and the clocks' position are the same after it.
+    pub fn hold_reset(&mut self, out: &mut Output)
+/*        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures keeps_ram { self.new.ram ≡ self.old.ram }*/
+/*        ensures sem { (self.new, out.new) ≡ specs.hold_reset_spec self.old out.old }*/
+/*        ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }*/
+/*        ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }*/
+    {
+        if !self.ppu.reset_wired {
+            self.run_held_ppu(out);
+        }
+        self.counters.master = self.counters.master.wrapping_add(clock::timing(self.region).cpu_div);
+        self.counters.cycles = self.counters.cycles.wrapping_add(1);
+        if out.want_audio {
+            out.audio.push(self.apu.levels());
+        }
+    }
+
+    /// The PPU's part of a whole CPU cycle, with nobody on the CPU's bus.
+    fn run_held_ppu(&mut self, out: &mut Output)
+/*        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures keeps_ram { self.new.ram ≡ self.old.ram }*/
+/*        ensures keeps_time {
+            (self.new.counters.master ≡ self.old.counters.master)
+            × (self.new.counters.cycles ≡ self.old.counters.cycles)
+        }*/
+/*        ensures sem { (self.new, out.new) ≡ specs.held_ppu_spec self.old out.old }*/
+    {
+        let cycle = clock::timing(self.region).cpu_div;
+        self.run_ppu(cycle, out);
+        self.clock.ppu_wait -= cycle;
+    }
+
+    /// The 2A03's own interrupt line as the CPU samples it: `found` is the line at the start of
+    /// the cycle. The fetch of a sample's last byte raises the DMC's flag, and the CPU sees that
+    /// from the next cycle on. So the instruction whose last cycle the fetch held up is followed
+    /// by one more instruction before the interrupt.
+    /// https://www.nesdev.org/wiki/APU_DMC#Memory_reader has no cycle for the flag; how the cycle
+    /// was found is in docs/pinning.md.
+    fn irq_seen(&self, owner: BusOwner, found: bool) -> bool
+/*        ensures sem { result ≡ specs.irq_seen owner found self.now.apu }*/
+    {
+        match owner {
+            BusOwner::DmcRead(_) => found,
+            _ => self.apu.irq(),
+        }
+    }
+
+    /// Frames since power-on. A frame, for movies and timing, runs from one
+    /// start of vertical blank to the next, and frame 0 from power-on to the
+    /// first: that is where a game's NMI handler is about to read the
+    /// controllers.
+    pub fn frames(&self) -> u64
+/*        ensures { result ≡ self.now.counters.vblanks }*/
+    {
+        self.counters.vblanks
+    }
+
+    /// Cycles until the next frame begins. Derived, never primitive.
+    pub fn run_frame(&mut self, input: Input, out: &mut Output)
+/*        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures next_frame { ¬ (self.new.counters.vblanks ≡ self.old.counters.vblanks) }*/
+/*        ensures exec_sem { specs.nes_run_frame_post self.old self.new out.old out.new input }*/
+    {
+        let frame = self.frames();
+        while self.frames() == frame {
+            self.cycle(input, out);
+        }
+    }
+
+    /// Runs each PPU dot that completes at or before offset `until` master
+    /// clocks from the start of the current CPU cycle.
+    fn run_ppu(&mut self, until: u64, out: &mut Output)
+/*        requires { until ≤ specs.cpu_div self.old.region }*/
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_region {
+            (self.new.region ≡ self.old.region)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+        }*/
+/*        ensures keeps_counters {
+            (self.new.counters.master ≡ self.old.counters.master)
+            × (self.new.counters.cycles ≡ self.old.counters.cycles)
+        }*/
+/*        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }*/
+/*        ensures keeps_ram { self.new.ram ≡ self.old.ram }*/
+/*        ensures keeps_bus { self.new.bus ≡ self.old.bus }*/
+/*        ensures keeps_ports { self.new.ports ≡ self.old.ports }*/
+/*        ensures counters_delta {
+            (self.new.counters.frames ≡ (self.old.counters.frames + (self.new.ppu.frame + 2 ^ 64 - self.old.ppu.frame) % 2 ^ 64) % 2 ^ 64)
+            × (self.new.counters.vblanks ≡ (self.old.counters.vblanks + (self.new.ppu.vblanks + 2 ^ 64 - self.old.ppu.vblanks) % 2 ^ 64) % 2 ^ 64)
+        }*/
+/*        ensures past_until { until < self.new.clock.ppu_wait }*/
+/*        ensures wait_mono { self.old.clock.ppu_wait ≤ self.new.clock.ppu_wait }*/
+/*        ensures wait_skip {
+            until < self.old.clock.ppu_wait
+            → self.new.clock.ppu_wait ≡ self.old.clock.ppu_wait
+        }*/
+/*        ensures wait_upper {
+            (self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region + specs.ppu_div self.old.region)
+            → (self.new.clock.ppu_wait ≤ specs.cpu_div self.old.region + specs.ppu_div self.old.region)
+        }*/
+/*        ensures progress {
+            (n : ℕ) × (n ≤ 5)
+            × (self.new.counters.vblanks ≡ (self.old.counters.vblanks + n) % 2 ^ 64)
+            × (self.new.ppu.vblanks ≡ (self.old.ppu.vblanks + n) % 2 ^ 64)
+            × ((n ≡ 0) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                          ≤ specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot))
+            × (((self.old.clock.ppu_wait ≤ until) × (n ≡ 0))
+               → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                  < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot))
+        }*/
+/*        ensures sem { (self.new, out.new) ≡ specs.run_ppu_spec self.old until out.old }*/
+    {
+        let step = clock::timing(self.region).ppu_div;
+        let frames_before = self.ppu.frame;
+        let vblanks_before = self.ppu.vblanks;
+        while self.clock.ppu_wait <= until {
+            self.ppu.tick(&mut self.cart, &mut out.video);
+            self.clock.ppu_wait += step;
+        }
+        self.counters.frames =
+            self.counters.frames.wrapping_add(self.ppu.frame.wrapping_sub(frames_before));
+        self.counters.vblanks =
+            self.counters.vblanks.wrapping_add(self.ppu.vblanks.wrapping_sub(vblanks_before));
+    }
+
+    /// Advances DMC reload/abort scheduling after `self.apu.clock()`.
+    /// https://www.nesdev.org/wiki/DMA
+    /// https://www.nesdev.org/wiki/APU_DMC
+    fn update_dmc_after_apu(
+        &mut self,
+        dmc_before: Option<u16>,
+        buf_before: bool,
+        bits_before: u8,
+    )
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures sem { self.new ≡ specs.update_dmc_after_apu_spec self.old dmc_before buf_before bits_before }*/
+    {
+        let buf_emptied = buf_before && self.apu.dmc.sample_buffer.is_none();
+        let output_reloaded = bits_before == 1 && self.apu.dmc.bits_remaining == 8;
+        if dmc_before.is_none() {
+            if let Some(dmc_addr) = self.apu.dmc_request() {
+                // On pre-mid-1990 chips (`!unexpected_dmc_reload`), an output
+                // unit rollover in the same APU cycle as a load DMA
+                // (`dmc_after_load == 3` at cycle end) triggers no reload DMA.
+                if self.dma.dmc_after_load != 3 || self.dma.unexpected_dmc_reload {
+                    self.dma.start_dmc_reload(dmc_addr);
+                }
+            } else if buf_emptied && self.dma.dmc_disable_delay > 0 {
+                // Explicit abort window: disabling DMC 2-3 cycles before the
+                // halt produces a 1-cycle abort; disabling 1 cycle before lets
+                // the full reload DMA run.
+                if self.dma.dmc_disable_delay == 1 {
+                    self.dma.start_dmc_abort();
+                } else {
+                    self.dma.start_dmc_reload(self.apu.dmc.current_address);
+                }
+            } else if buf_emptied {
+                // Implicit-stop window:
+                // - dmc_after_load == 3 (same APU cycle as load DmcRead):
+                //   post-mid-1990 RP2A03G/H triggers an unexpected 4-cycle
+                //   reload DMA re-reading the same address; earlier chips none.
+                // - dmc_after_load == 1 (previous APU cycle, 2 CPU cycles after
+                //   load DmcRead): 1-cycle abort on the next PUT cycle.
+                self.dma.note_dmc_output_empty(self.apu.odd_cycle, self.apu.dmc.is_active());
+            }
+        } else if output_reloaded && !self.dma.unexpected_dmc_reload {
+            if let Some(dmc_addr) = self.apu.dmc_request() {
+                // On pre-mid-1990 chips, if an earlier reload was suppressed
+                // during a load DMA, the next output unit rollover re-requests
+                // the pending sample byte.
+                self.dma.start_dmc_reload(dmc_addr);
+            }
+        }
+    }
+
+    /// Re-samples the unlatched sprite 0 hit and sprite overflow flags of a $2002 read as the CPU
+    /// takes the byte. The hit is set in the middle of a dot and every flag is cleared at a dot's
+    /// start, so a hit from a dot that began after the read did comes too late. A 2C05 (`ppu`, see
+    /// `Wires::ppu`) also drives its identifier, and with that all eight bits.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    /// The byte of a read as the CPU takes it, at `lines_at`. The PPU has driven `data` since the
+    /// access, and what it drives can have changed since.
+    ///
+    /// On a `$2002` read (`status`), the 2C02 freezes VBL when M2 rises (`access_at`), while sprite 0
+    /// hit and sprite overflow stay unlatched and reflect their state now.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    /// The second of two reads of `$2007` may find the buffer open (`takes_again`).
+    fn settle_read(&mut self, owner: BusOwner, data: u8, ppu: u8, status: bool, again: bool) -> u8
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures sem { (self.new, result) ≡ specs.settle_read_lines ppu self.old owner «data» status again }*/
+    {
+        if status {
+            return self.refresh_status_sprites(owner, data, ppu);
+        }
+        if !again {
+            return data;
+        }
+        // One dot has begun since the access. The byte is on the pins if it began before `lines_at`
+        // and not at it.
+        let timing = clock::timing(self.region);
+        let byte = self.ppu.take_pins(self.clock.ppu_wait < timing.lines_at + timing.ppu_div);
+        self.bus = byte;
+        match owner {
+            BusOwner::Cpu => {
+                self.internal_bus = byte;
+            }
+            _ => {}
+        }
+        byte
+    }
+
+    /// Whether a read of `$2007` still changes after the access: while the PPU renders, it can be the
+    /// second in a row, and the first may end in a dot that begins before the CPU takes the byte.
+    /// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+    fn takes_again(&self, timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+/*        ensures sem { result ≡ specs.takes_again timing owner cpu_write cpu_addr self.now }*/
+    {
+        is_data_read(owner, cpu_write, cpu_addr)
+            && self.clock.ppu_wait <= timing.lines_at
+            && self.ppu.second_read_waits()
+    }
+
+    fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8, ppu: u8) -> u8
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures sem { (self.new, result) ≡ specs.refresh_status ppu self.old owner «data» }*/
+    {
+        let hit = if self.ppu.sprite0_hit { data & 0x40 } else { 0 };
+        let overflow = if self.ppu.sprite_overflow { 0x20 } else { 0 };
+        let spr_bits = hit | overflow;
+        let updated = with_identifier(ppu, (data & !0x60) | spr_bits);
+        self.bus = with_identifier(ppu, (self.bus & !0x60) | spr_bits);
+        self.ppu.io_latch = with_identifier(ppu, (self.ppu.io_latch & !0x60) | spr_bits);
+        self.ppu.latch_age[5] = 0;
+        self.ppu.latch_age[6] = 0;
+        if ppu != 0 {
+            self.ppu.latch_age = [0; 8];
+        }
+        match owner {
+            BusOwner::Cpu => {
+                self.internal_bus = with_identifier(ppu, (self.internal_bus & !0x60) | spr_bits);
+            }
+            BusOwner::OamRead(_) => {
+                self.dma.oam_latch = with_identifier(ppu, (self.dma.oam_latch & !0x60) | spr_bits);
+            }
+            _ => {}
+        }
+        updated
+    }
+
+    /// Performs the single bus access chosen by the DMA unit for this cycle.
+    /// https://www.nesdev.org/wiki/DMA
+    fn perform_bus_access(
+        &mut self,
+        owner: BusOwner,
+        cpu_addr: u16,
+        cpu_data: u8,
+        input: Input,
+        lines: Wires,
+    ) -> u8
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+        }*/
+/*        ensures ram_frame { specs.ram_bus_frame owner cpu_addr cpu_data self.old.ram self.new.ram }*/
+/*        ensures cpu_data { (lines ≡ specs.no_lines) → specs.bus_access_data_claim self.old owner cpu_addr cpu_data input.pads result }*/
+/*        ensures sem { (cw2 : Bool) × ((self.new, result) ≡ specs.perform_bus_access_lines_spec self.old owner cpu_addr cpu_data cw2 input lines) }*/
+/*        ensures pins_exact { specs.perform_bus_access_lines_pins_exact self.old owner cpu_addr cpu_data input lines self.new result }*/
+    {
+        let mut new_oe = 0u8;
+        let val = match owner {
+            BusOwner::Cpu => {
+                if self.cpu.pins().write {
+                    let register = wired_register(cpu_addr, lines.ppu);
+                    self.write(register, cpu_data, input);
+                    self.dma.record_bus(cpu_addr, true);
+                    cpu_data
+                } else {
+                    let (read, oe) = self.read_cpu(cpu_addr, input);
+                    let v = self.drive_lines(read, oe, lines);
+                    new_oe = oe;
+                    self.internal_bus = v;
+                    self.dma.record_bus(cpu_addr, false);
+                    v
+                }
+            }
+            BusOwner::HaltRepeat => {
+                // UNPINNED (PAL 2A07): the 2A07 does not repeat reads of
+                // $2000-$3FFF, $4015, $4016, or $4017 during DMA no-operation
+                // cycles, though the exact dummy-read mechanism is not
+                // understood. Non-register reads (RAM/ROM) still update `bus`,
+                // matching the experimental $4000-page OAM DMA open-bus opcode.
+                // https://www.nesdev.org/wiki/DMA#Register_conflicts
+                // Synthetic tests in `tests/test_pin_pal_dma.py` verify both
+                // `$2002` VBL and `$4016` double-clock suppression on PAL vs NTSC.
+                let suppress = is_pal_region(self.region) && cpu_addr >= 0x2000 && cpu_addr < 0x4020;
+                if suppress {
+                    self.dma.record_bus(cpu_addr, false);
+                    self.bus
+                } else {
+                    let (read, oe) = self.read_cpu(cpu_addr, input);
+                    let v = self.drive_lines(read, oe, lines);
+                    new_oe = oe;
+                    self.dma.record_bus(cpu_addr, false);
+                    v
+                }
+            }
+            BusOwner::OamRead(addr) => {
+                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false);
+                let v = self.drive_lines(read, oe, lines);
+                new_oe = oe;
+                self.dma.record_bus(bus_addr, false);
+                self.dma.finish_oam_read(v);
+                v
+            }
+            BusOwner::OamWrite(byte) => {
+                self.bus = byte;
+                self.ppu.write(4, byte, &mut self.cart);
+                self.cart.snoop(0x2004, byte);
+                self.dma.record_bus(0x2004, true);
+                byte
+            }
+            BusOwner::DmcRead(addr) => {
+                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, true);
+                let v = self.drive_lines(read, oe, lines);
+                new_oe = oe;
+                self.dma.finish_dmc_read();
+                self.dma.record_bus(bus_addr, false);
+                self.dma.end_late(is_dendy_region(self.region));
+                v
+            }
+        };
+        self.ports.finish_bus(new_oe, input.pads);
+        val
+    }
+
+    /// Adds to a read the levels that a device drives on the lines of the port whose /OE the read
+    /// asserted, if it asserted one: bit 0 of `oe` for $4016, bit 1 for $4017. D0 reads as 0
+    /// where the standard controller is unplugged.
+    /// https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus
+    fn drive_lines(&mut self, value: u8, oe: u8, lines: Wires) -> u8
+/*        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu ≡ self.old.ppu)
+            × (self.new.cart ≡ self.old.cart)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures sem { (self.new, result) ≡ specs.drive_lines self.old value oe lines }*/
+    {
+        let line = if oe == 0 {
+            0
+        } else if oe == 1 {
+            lines.ports[0]
+        } else {
+            lines.ports[1]
+        };
+        self.bus = with_line(line, self.bus);
+        with_line(line, value)
+    }
+
+    /// Reads external memory or PPU without touching 2A03 internal APU/joypad
+    /// registers ($4000-$401F returns the external open bus latch).
+    /// https://www.nesdev.org/wiki/CPU_memory_map
+    fn read_external(&mut self, addr: u16) -> u8
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures map_ram { (addr < 8192) → ((result ≡ specs.read_ram_val self.old addr) × (self.new ≡ self.old)) }*/
+/*        ensures map_open_bus { (16384 ≤ addr) × (addr < 16416) → ((result ≡ self.old.bus) × (self.new ≡ self.old)) }*/
+/*        ensures map_cart { (16416 ≤ addr) → ((result ≡ specs.read_cart_val self.old addr) × (self.new ≡ specs.read_cart_ext_nes self.old addr)) }*/
+/*        ensures sem { (self.new, result) ≡ specs.read_external_spec self.old addr }*/
+    {
+        if addr < 0x2000 {
+            self.ram[ram_index(addr)]
+        } else if addr < 0x4000 {
+            let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
+            self.ppu.read(addr & 7, moment, &mut self.cart)
+        } else if addr < 0x4020 {
+            self.bus
+        } else {
+            let val = match self.cart.cpu_read(addr) {
+                Some(value) => value,
+                None => self.bus,
+            };
+            self.cart.cpu_read_ack(addr, val);
+            val
+        }
+    }
+
+    /// Performs a read driven by the CPU address bus (normal or halt repeat).
+    /// Returns `(value, joypad_oe_mask)`.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior
+    fn read_cpu(&mut self, addr: u16, input: Input) -> (u8, u8)
+/*        ensures { result.1 ≤ 3 }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures map_ram { (addr < 8192) → ((result.0 ≡ specs.read_ram_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_ram_nes self.old addr)) }*/
+/*        ensures map_4015 { (addr ≡ 16405) → ((result.0 ≡ specs.read_4015_val self.old) × (result.1 ≡ 0) × (self.new ≡ specs.read_4015_nes self.old)) }*/
+/*        ensures map_4016 { (addr ≡ 16406) → ((result.0 ≡ specs.read_joy_val self.old 0 input.pads) × (result.1 ≡ 1) × (self.new ≡ specs.read_joy_nes self.old 0 input.pads)) }*/
+/*        ensures map_4017 { (addr ≡ 16407) → ((result.0 ≡ specs.read_joy_val self.old 1 input.pads) × (result.1 ≡ 2) × (self.new ≡ specs.read_joy_nes self.old 1 input.pads)) }*/
+/*        ensures map_open_bus {
+            (16384 ≤ addr) × (addr < 16416) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) × (¬ (addr ≡ 16407))
+            → ((result.0 ≡ self.old.bus) × (result.1 ≡ 0) × (self.new ≡ self.old))
+        }*/
+/*        ensures map_cart { (16416 ≤ addr) → ((result.0 ≡ specs.read_cart_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_cart_nes self.old addr)) }*/
+/*        ensures cpu_data { specs.cpu_read_data_claim self.old addr input.pads result.0 }*/
+/*        ensures sem { (self.new, result.0, result.1) ≡ specs.read_cpu_spec self.old addr input }*/
+    {
+        if addr == 0x4015 {
+            // $4015 is internal to the 2A03 and never drives the external bus;
+            // bit 5 reads the internal data bus latch.
+            // https://www.nesdev.org/wiki/Open_bus_behavior
+            // The DMC's bit falls late on a Dendy.
+            let late = late_dmc_bit(is_dendy_region(self.region), self.dma.dmc_after_load);
+            let val = (self.apu.read_status() | late) | (self.internal_bus & 0x20);
+            return (val, 0);
+        }
+        if addr == 0x4016 || addr == 0x4017 {
+            let port = (addr - 0x4016) as usize;
+            let bit = self.ports.read_port(port, input.pads);
+            let val = (self.bus & 0xE0) | bit;
+            self.bus = val;
+            return (val, 1u8 << port);
+        }
+        let val = self.read_external(addr);
+        self.bus = val;
+        (val, 0)
+    }
+
+    /// Performs a DMA read from `dma_addr` while the 6502 address bus holds
+    /// `cpu_addr`. On the 2A03 (NTSC/Dendy), APU/joypad registers respond to
+    /// `dma_addr & $1F` only when `cpu_addr` is in `$4000..=$401F`. On the
+    /// 2A07 (PAL), DMA reads do not trigger internal APU/joypad registers
+    /// (UNPINNED mechanism; https://www.nesdev.org/wiki/DMA#Register_conflicts).
+    /// Returns `(bus_value, joypad_oe_mask, recorded_addr)`.
+    /// https://www.nesdev.org/wiki/DMA#Bus_conflicts
+    fn read_dma_bus(
+        &mut self,
+        dma_addr: u16,
+        cpu_addr: u16,
+        input: Input,
+        is_dmc: bool,
+    ) -> (u8, u8, u16)
+/*        ensures { result.1 ≤ 3 }*/
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }*/
+/*        ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_spec self.old dma_addr cpu_addr input is_dmc }*/
+    {
+        let pal = is_pal_region(self.region);
+        let ext = self.read_external(dma_addr);
+        let apu_active = !pal && cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
+        let reg = dma_addr & 0x1F;
+        if apu_active && reg == 0x15 {
+            let apu_val = self.apu.read_status();
+            if is_dmc {
+                // DMC bus conflict clears the frame IRQ flag without driving
+                // the external bus or sample byte with APU status. The status keeps the sample
+                // byte off the internal data bus: AccuracyCoin, "Internal Data Bus", test 2.
+                // https://github.com/100thCoin/AccuracyCoin
+                self.bus = ext;
+                self.apu.dmc_supply(ext);
+                return (ext, 0, 0x4015);
+            }
+            let val = apu_val | (ext & 0x20);
+            self.bus = val;
+            return (val, 0, 0x4015);
+        }
+        if apu_active && (reg == 0x16 || reg == 0x17) {
+            let port = (reg - 0x16) as usize;
+            let bit = self.ports.read_port(port, input.pads);
+            let val = (ext & 0xE0) | bit;
+            self.bus = val;
+            if is_dmc {
+                self.internal_bus = val;
+                self.apu.dmc_supply(ext);
+            }
+            return (val, 1u8 << port, 0x4000 | reg);
+        }
+        self.bus = ext;
+        if is_dmc {
+            // The byte comes in over the internal data bus, where bit 5 of $4015 is read from.
+            // Read from the 2A03's netlist (tests/test_apu_edges.py). The CPU's next opcode replaces
+            // what OAM DMA leaves there.
+            // https://www.nesdev.org/wiki/Open_bus_behavior
+            self.internal_bus = ext;
+            self.apu.dmc_supply(ext);
+        }
+        (ext, 0, dma_addr)
+    }
+
+    /// The CPU's view of a write.
+    fn write(&mut self, addr: u16, data: u8, input: Input)
+/*        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+        }*/
+/*        ensures ram_frame { specs.ram_write_frame self.old.ram self.new.ram addr «data» }*/
+/*        ensures map_ram { (addr < 8192) → (self.new ≡ specs.write_ram_nes self.old addr «data») }*/
+/*        ensures map_oam_dma { (addr ≡ 16404) → (self.new ≡ specs.write_oam_dma_nes self.old «data») }*/
+/*        ensures map_4016 { (addr ≡ 16406) → (self.new ≡ specs.write_4016_nes self.old «data») }*/
+/*        ensures map_4015 { (addr ≡ 16405) → (self.new ≡ specs.write_4015_nes self.old «data») }*/
+/*        ensures map_apu { (16384 ≤ addr) × (addr < 16408) × (¬ (addr ≡ 16404)) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) → (self.new ≡ specs.write_apu_nes self.old addr «data») }*/
+/*        ensures map_open_bus { (16408 ≤ addr) × (addr < 16416) → (self.new ≡ specs.write_open_bus_nes self.old addr «data») }*/
+/*        ensures map_cart { (16416 ≤ addr) → (self.new ≡ specs.write_cart_nes self.old addr «data») }*/
+/*        ensures sem { self.new ≡ specs.write_spec self.old addr «data» input }*/
+    {
+        let prev_bus = self.bus;
+        self.bus = data;
+        self.internal_bus = data;
+        if addr < 0x2000 {
+            self.ram[ram_index(addr)] = data;
+            self.cart.snoop(addr, data);
+        } else if addr < 0x4000 {
+            // The PPU's registers take in the byte that was on the bus before the CPU drives its own
+            // (`prev_bus`): `moment` says which dots see it.
+            // https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+            // https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+            let t = clock::timing(self.region);
+            let moment = clock::moment(t, self.clock.ppu_wait);
+            self.ppu.write_with_bus(addr & 7, data, prev_bus, moment, &mut self.cart);
+            self.cart.snoop(addr, data);
+        } else if addr == 0x4014 {
+            self.dma.start_oam(data);
+            self.cart.snoop(0x4014, data);
+        } else if addr == 0x4016 {
+            self.ports.write(data, input.pads);
+            self.cart.out_write(data);
+            self.cart.snoop(0x4016, data);
+        } else if addr == 0x4015 {
+            let active_before = self.apu.dmc.is_active();
+            let before = self.apu.dmc_request();
+            self.apu.write(addr, data);
+            let after = self.apu.dmc_request();
+            if before.is_none() {
+                if let Some(dmc_addr) = after {
+                    self.dma.start_dmc_load(dmc_addr, self.apu.odd_cycle);
+                } else if !active_before && (data & 0x10) != 0 {
+                    self.dma.start_dmc_enable_delay(self.apu.odd_cycle);
+                } else if active_before && (data & 0x10) == 0 {
+                    self.dma.start_dmc_disable(self.apu.odd_cycle);
+                }
+            } else if after.is_none() {
+                self.dma.start_dmc_disable(self.apu.odd_cycle);
+            }
+            self.cart.snoop(0x4015, data);
+        } else if addr < 0x4018 {
+            self.apu.write(addr, data);
+            self.cart.snoop(addr, data);
+        } else if addr >= 0x4020 {
+            self.cart.cpu_write(addr, data);
+        } else {
+            self.cart.snoop(addr, data);
+        }
+    }
+}
+
+fn is_pal_region(region: Region) -> bool
+/*    ensures sem { result ≡ specs.is_pal region }*/
+{
+    match region {
+        Region::Pal => true,
+        _ => false,
+    }
+}
+
+fn is_dendy_region(region: Region) -> bool
+/*    ensures sem { result ≡ specs.is_dendy region }*/
+{
+    match region {
+        Region::Dendy => true,
+        _ => false,
+    }
+}
+
+/// Bit 4 of $4015 in the two cycles by which a Dendy's CPU keeps it longer after the DMC's last
+/// byte ([`Dma::end_late`]).
+fn late_dmc_bit(late: bool, after_load: u8) -> u8
+/*    ensures sem { result ≡ specs.late_dmc_bit late after_load }*/
+{
+    if late && after_load >= 3 { 0x10 } else { 0 }
+}
+
+/// When in its cycle the bus access happens, in master clocks. A board takes a write when M2 falls,
+/// at the cycle's end, and what the PPU reads before that still comes from the old bank. A byte
+/// needs some 140 ns, half a dot and more, to come out of a memory, so the first dot that ends with
+/// a byte from the new bank is the one after `lines_at`. The chips' own registers come earlier: what
+/// their effects wait for is in `clock::moment`. UNPINNED: no test program looks at the dot.
+///
+/// The PPU's registers but for the two data ports follow the bus from M2's rise on, and a write to
+/// them comes then, two master clocks before `byte_at`. If a dot ends before the CPU's byte is on the
+/// bus, it sees what was there before. A write to `$2001` comes at `byte_at`: what of it counts at
+/// once is greyscale, whose way to the picture is that much longer (docs/pinning.md, "The CPU's
+/// cycle among the dots"). `tests/test_clock_edges.py` compares the registers with the 2C02's netlist.
+///
+/// While the PPU renders (`renders`), a write to `$2007` only starts the PPU's own access, some dots
+/// later, and ends the one before sooner. The dot in which that one ends can begin before M2 falls,
+/// so the write comes when a read does.
+/// https://www.nesdev.org/wiki/Cartridge_connector
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+pub fn access_at(
+    timing: Timing,
+    owner: BusOwner,
+    cpu_write: bool,
+    cpu_addr: u16,
+    blank: bool,
+    renders: bool,
+) -> u64
+/*    ensures small { result ≤ timing.cpu_div }*/
+/*    ensures sem { result ≡ specs.access_at timing owner cpu_write cpu_addr blank renders }*/
+{
+    match owner {
+        BusOwner::Cpu => {
+            if !cpu_write {
+                read_moment(timing, cpu_addr, blank)
+            } else if cpu_addr >= 0x4020 {
+                timing.lines_at
+            } else if early_register(cpu_addr) && cpu_addr & 7 == 1 {
+                timing.byte_at
+            } else if early_register(cpu_addr) {
+                timing.byte_at - 2
+            } else if renders && is_data_port(cpu_addr) {
+                timing.read_at
+            } else {
+                timing.write_at
+            }
+        }
+        BusOwner::OamWrite(_) => timing.write_at,
+        BusOwner::HaltRepeat => read_moment(timing, cpu_addr, blank),
+        BusOwner::OamRead(addr) => read_moment(timing, addr, blank),
+        BusOwner::DmcRead(addr) => read_moment(timing, addr, blank),
+    }
+}
+
+/// When a read happens. The vertical blank flag goes through a buffer in the PPU that freezes as M2
+/// rises, so a read of `$2002` in a line without a picture (`blank`) comes at `flag_at`. In the
+/// picture's lines it comes with all others: there it is sprite 0's hit that matters. A read of
+/// `$2004` comes a master clock after `flag_at`, as on the 2C02's netlist in all four positions of
+/// the clocks (`tests/test_clock_edges.py`).
+/// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+fn read_moment(timing: Timing, addr: u16, blank: bool) -> u64
+/*    ensures small { result ≤ timing.cpu_div }*/
+/*    ensures sem { result ≡ specs.read_moment timing addr blank }*/
+{
+    let of_ppu = addr >= 0x2000 && addr < 0x4000;
+    if of_ppu && addr & 7 == 4 {
+        timing.flag_at + 1
+    } else if of_ppu && blank && addr & 7 == 2 {
+        timing.flag_at
+    } else {
+        timing.read_at
+    }
+}
+
+/// When the CPU samples its lines. A dot that begins at that very moment is seen if it raises the
+/// PPU's NMI and not if it ends it (`ends`): the last enabling of NMI that still gives one, and the
+/// first that does not, are both in AccuracyCoin. A read of `$2002` has cleared the flag by then.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+fn lines_moment(timing: Timing, status_read: bool, ends: bool, at: u64) -> u64
+/*    ensures small { result ≤ timing.cpu_div }*/
+/*    ensures sem { result ≡ specs.lines_moment timing status_read ends at }*/
+{
+    if ends && !status_read && at < timing.lines_at {
+        timing.lines_at - 1
+    } else {
+        timing.lines_at
+    }
+}
+
+/// Whether the PPU follows a write to this address from M2's rise on: `$2000` to `$2003`, `$2005` and
+/// `$2006`, with their mirrors.
+/// https://www.nesdev.org/wiki/PPU_registers#Ports
+fn early_register(addr: u16) -> bool
+/*    ensures sem { result ≡ specs.early_register addr }*/
+{
+    addr < 0x4000 && addr >= 0x2000 && addr & 7 != 4 && addr & 7 != 7
+}
+
+/// Whether an address is `$2007` or a mirror of it.
+/// https://www.nesdev.org/wiki/PPU_registers#Ports
+fn is_data_port(addr: u16) -> bool
+/*    ensures sem { result ≡ specs.is_data_port addr }*/
+{
+    addr >= 0x2000 && addr < 0x4000 && addr & 7 == 7
+}
+
+/// Whether the CPU reads `$2007`, by itself or as it repeats its read while DMA halts it.
+/// https://www.nesdev.org/wiki/DMA#Register_conflicts
+fn is_data_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+/*    ensures sem { result ≡ specs.is_data_read owner cpu_write cpu_addr }*/
+{
+    match owner {
+        BusOwner::Cpu => !cpu_write && is_data_port(cpu_addr),
+        BusOwner::HaltRepeat => is_data_port(cpu_addr),
+        BusOwner::OamRead(_) => false,
+        BusOwner::OamWrite(_) => false,
+        BusOwner::DmcRead(_) => false,
+    }
+}
+
+fn is_ppu_status_read(region: Region, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+/*    ensures sem { result ≡ specs.is_ppu_status_read_for_spec region owner cpu_write cpu_addr }*/
+{
+    let addr = match owner {
+        BusOwner::Cpu => {
+            if cpu_write {
+                return false;
+            }
+            cpu_addr
+        }
+        BusOwner::HaltRepeat => {
+            // UNPINNED (PAL 2A07): $2002 is not re-read during DMA halt repeats,
+            // so skip the late-cycle M2-fall sprite-flag refresh too.
+            // https://www.nesdev.org/wiki/DMA#Register_conflicts
+            if is_pal_region(region) {
+                return false;
+            }
+            cpu_addr
+        }
+        BusOwner::OamRead(a) => a,
+        BusOwner::DmcRead(a) => a,
+        BusOwner::OamWrite(_) => return false,
+    };
+    addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2
+}

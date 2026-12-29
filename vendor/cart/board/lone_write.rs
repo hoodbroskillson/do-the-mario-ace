@@ -1,0 +1,530 @@
+//! What the CPU sees of the boards of `lone.rt`.
+//!
+//! | Mapper | `regs` |
+//! |---|---|
+//! | 53 | 0: the byte written to $6000-$7FFF; 1: that written to $8000-$FFFF |
+//! | 170 | 0: bit 6 of the last byte written to $6502 or $7000, in bit 7 |
+//! | 175 | 0: the bank written to $A000; 1: the one in use; 2: the byte written to $8000 |
+//! | 204 | 0: A7 to A0 of the last write to $8000-$FFFF |
+//! | 428 | 0: the byte written to $8000-$FFFF; 1 and 2: those written to $6001 and $6002 |
+//! | 51 | 0: bits 1 and 4 of the byte written to $6000-$7FFF; 1: that written to $8000-$FFFF |
+//! | 99 | 0: bit 2 of the last byte written to $4016 |
+//! | 216 | 0: A3 to A0 of the last write to $8000-$FFFF; 1: the byte written to $5000-$57FF |
+//! | 233, 283, 433, 517 | 0: the byte written to $8000-$FFFF |
+//! | 244 | 0 and 1: the last bytes written with bit 3 clear and set |
+//! | 331 | 0, 1, 2: the bytes written to $A000, $C000 and $E000 |
+//! | 352 | 0: the number of the game |
+//! | 354 | 0: the byte written to the latch; 1: bits 0 to 4 of its address, and A12 in bit 5 |
+//! | 360 | 0: the five switches |
+//! | 400 | 0: $C000; 1: $7000; 2: $7800 |
+//! | 418 | 0: the byte written to $8001; 1: that written to $9001 |
+//! | 452 | 0: the byte written to the latch; 1: bits 1 to 8 of its address |
+//! | 515 | 0: the byte written to $8000; 1: whether the converter is selected; 2: its clock; 3: how often that rose, up to 3 |
+//! | 551 | 0 to 3: $4800 to $4803 |
+//!
+//! Not modelled: 400's lights and its display; the cards of 216, the keyboard and the tape of 329, 515's
+//! music chip, and what the microphones of 515 and 517 hear.
+//#![dialect(Rust)]
+
+use super::bank_offset;
+use super::lone::{Lone, LoneKind};
+
+const PRG_8K: usize = 8192;
+/// The last 8 KiB page of the first 256 KiB.
+const LAST_256K: usize = 31;
+
+/// 283's page of PRG ROM at $6000: a chip of 8 KiB, if there is one, comes last in the image and
+/// makes its size no power of two. https://www.nesdev.org/wiki/NES_2.0_Mapper_283
+fn low_page_283(len: usize) -> usize
+/*    ensures sem { result ≡ specs.lone_low_page_283 len }*/
+{
+    let pages = len / PRG_8K;
+    if pages > 1 && (pages & (pages - 1)) != 0 { pages - 1 } else { LAST_256K }
+}
+
+impl Lone {
+    /// 354's page says that a reset clears its latch, and 352's that a reset picks the game.
+    /// 51 goes back to its menu; the PAL of one board leaves the mirroring as it was. 428 and 500 to 502 clear
+    /// their outer registers, and not the game's latch.
+    /// UNPINNED: that 352's games come in the image's order, and that the others keep their latches.
+    pub fn reset(&mut self)
+/*        ensures sem { self.new ≡ specs.lone_reset self.old }*/
+    {
+        match self.kind {
+            LoneKind::M354 | LoneKind::M354Wide => {
+                self.regs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, self.byte(15)];
+            }
+            LoneKind::M352 => self.regs[0] = self.byte(0).wrapping_add(1),
+            LoneKind::M51 | LoneKind::M51Pal => {
+                self.regs[0] = match self.kind { LoneKind::M51 => 0x02, _ => (self.byte(0) & 0x10) + 0x02 };
+                self.regs[1] = 0;
+            }
+            LoneKind::M175 => {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+            }
+            LoneKind::M428 | LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => {
+                self.regs[1] = 0;
+                self.regs[2] = 0;
+            }
+            _ => {}
+        }
+    }
+
+    // ---- $4020-$7FFF ----
+
+    /// The PRG ROM that a board has at $6000, as an offset into it.
+    fn low_rom(&self, len: usize, addr: u16) -> Option<usize>
+/*        requires some { 0 < len }*/
+/*        ensures sem { result ≡ specs.lone_low_rom self.now len addr }*/
+    {
+        match self.kind {
+            LoneKind::M51 | LoneKind::M51Pal => Some(bank_offset(len, PRG_8K, self.low_page_51(), addr)),
+            // 2 KiB behind the 32 KiB for $8000, seen twice.
+            LoneKind::M55 => if addr < 0x7000 { Some((0x8000 + ((addr as usize) & 0x07FF)) % len) } else { None },
+            LoneKind::M283 => Some(bank_offset(len, PRG_8K, low_page_283(len), addr)),
+            LoneKind::M354 | LoneKind::M354Wide => {
+                if (self.reg(1) & 0x07) == 0x05 {
+                    Some(bank_offset(len, PRG_8K, (self.base_354() << 1) + (self.reg(0) >> 7), addr))
+                } else {
+                    None
+                }
+            }
+            LoneKind::M53 => Some(bank_offset(len, PRG_8K, ((self.reg(0) & 0x0F) << 4) + 0x0F, addr)),
+            // The image has 48 KiB for $4000-$FFFF.
+            LoneKind::M474 | LoneKind::M474Short => Some(((addr as usize) & 0x3FFF) % len),
+            _ => None,
+        }
+    }
+
+    /// The first address where a board answers: 474's ROM is there below $6000 too.
+    fn first(&self) -> u16
+/*        ensures sem { result ≡ specs.lone_first self.now }*/
+    {
+        match self.kind {
+            LoneKind::M474 => 0x4020,
+            LoneKind::M474Short => 0x4800,
+            LoneKind::M216 | LoneKind::M329 => 0x5000,
+            _ => 0x6000,
+        }
+    }
+
+    /// Bytes of RAM at $6000 before it repeats: 55 and 99 have 2 KiB.
+    fn ram_mask(&self) -> usize
+/*        ensures sem { result ≡ specs.lone_ram_mask self.now }*/
+    {
+        match self.kind {
+            LoneKind::M55 | LoneKind::M99 => 0x07FF,
+            _ => 0x1FFF,
+        }
+    }
+
+    fn read_low(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        requires some { 0 < length prg.now }*/
+/*        ensures sem { result ≡ specs.lone_read_low self.now prg.now prg_ram.now addr }*/
+    {
+        match self.low_rom(prg.len(), addr) {
+            Some(at) => Some(prg[at]),
+            None => if prg_ram.is_empty() || !self.has_low_ram() { None } else { Some(prg_ram[((addr as usize) & self.ram_mask()) % prg_ram.len()]) },
+        }
+    }
+
+    /// Whether something other than a memory is at `addr`, below $8000.
+    fn has_port(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.lone_has_port self.now addr }*/
+    {
+        match self.kind {
+            LoneKind::M329 => addr < 0x6000,
+            LoneKind::M216 | LoneKind::M515 | LoneKind::M517 | LoneKind::M170 => true,
+            _ => false,
+        }
+    }
+
+    /// What it answers. The lines that nothing drives keep the address's high byte:
+    /// https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus
+    fn read_port(&self, addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.lone_read_port self.now addr }*/
+    {
+        let open = (addr >> 8) as u8;
+        match self.kind {
+            // The two card readers, both empty: no card in the second, whose data line has a pull-up.
+            // UNPINNED: that the first one's data line, which has none, reads high.
+            LoneKind::M216 => {
+                if (addr & 0xF800) == 0x5000 && (self.reg(1) & 0x08) == 0 { Some((open & 0x3E) | 0xC1) } else { None }
+            }
+            // No key has been pressed. UNPINNED: that the tape's amplifier rests high.
+            LoneKind::M329 => Some((open & 0xE0) | 0x10),
+            // UNPINNED: that no other address answers.
+            LoneKind::M170 => if addr == 0x7001 || addr == 0x7777 { Some((open & 0x7F) | self.byte(0)) } else { None },
+            // The converter's data line, which idles high. After the three bits that start a conversion it
+            // is low: a zero, and then the eight bits of silence.
+            // https://www.ti.com/lit/ds/symlink/adc0832-n.pdf
+            LoneKind::M515 => {
+                if (addr & 0xE003) == 0x6003 {
+                    Some((open & 0x7F) | (if self.reg(3) == 3 { 0 } else { 0x80 }))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 515's page: the cartridge's own ROM is the last 1 MiB of the image, and that of the one plugged
+    /// into it comes before. https://www.nesdev.org/wiki/NES_2.0_Mapper_515
+    fn page_515(&self, len: usize, slot: usize) -> Option<usize>
+/*        requires inside { slot < 4 }*/
+/*        ensures sem { result ≡ specs.lone_page_515 self.now len slot }*/
+    {
+        let before = if len > 0x100000 { (len - 0x100000) / 0x4000 } else { 0 };
+        let bank = self.reg(0) & 0x3F;
+        if slot >= 2 {
+            Some((before + 0x3F) * 2 + (slot & 0x01))
+        } else if (self.reg(0) & 0x80) != 0 {
+            Some((before + bank) * 2 + (slot & 0x01))
+        } else if before == 0 {
+            None
+        } else {
+            Some(((self.reg(0) & 0x7F) % before) * 2 + (slot & 0x01))
+        }
+    }
+
+    /// 99's page: an image has the ROMs of the four sockets that end at $FFFF, and then the other half of a larger
+    /// one in the first socket, which OUT2 picks. UNPINNED: that fewer than four are those at the end, where the
+    /// vectors are. https://www.nesdev.org/wiki/INES_Mapper_099#Hardware
+    fn page_99(&self, len: usize, slot: usize) -> Option<usize>
+/*        requires inside { slot < 4 }*/
+/*        ensures sem { result ≡ specs.lone_page_99 self.now len slot }*/
+    {
+        let pages = len / PRG_8K;
+        if pages < 4 {
+            if slot + pages < 4 { None } else { Some(slot + pages - 4) }
+        } else if pages > 4 && slot == 0 && self.reg(0) != 0 {
+            Some(4)
+        } else {
+            Some(slot)
+        }
+    }
+
+    /// The pins OUT0 to OUT2, which a write to $4016 sets. The Vs. System has OUT2 choose the ROMs.
+    /// https://www.nesdev.org/wiki/Vs._System#Controller_and_CHR_ROM_bank_($4016_write)
+    pub fn out_write(&mut self, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_out_write self.old «data» }*/
+    {
+        match self.kind {
+            LoneKind::M99 => self.regs[0] = (data >> 2) & 0x01,
+            _ => {}
+        }
+    }
+
+    /// 175 turns to the bank that waits when the console reads the low byte of the reset vector: a program
+    /// goes to another game by `JMP ($FFFC)`.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.lone_cpu_read_ack self.old addr }*/
+    {
+        match self.kind {
+            LoneKind::M175 => if addr == 0xFFFC { self.regs[1] = self.byte(0); },
+            _ => {}
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.lone_cpu_read self.now prg.now prg_ram.now addr }*/
+    {
+        if prg.is_empty() || addr < self.first() {
+            None
+        } else if addr < 0x8000 {
+            if self.has_port(addr) { self.read_port(addr) } else { self.read_low(prg, prg_ram, addr) }
+        } else if self.reads_constant(addr) {
+            Some(0x3A)
+        } else {
+            let slot = ((addr as usize) >> 13) & 0x03;
+            if self.shows_ram(slot) && !prg_ram.is_empty() {
+                Some(prg_ram[((addr as usize) & 0x1FFF) % prg_ram.len()])
+            } else {
+                self.read_rom(prg, slot, addr)
+            }
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], slot: usize, addr: u16) -> Option<u8>
+/*        requires inside { slot < 4 }*/
+/*        requires some { 0 < length prg.now }*/
+/*        ensures sem { result ≡ specs.lone_read_rom self.now prg.now slot addr }*/
+    {
+        let page = match self.kind {
+            LoneKind::M515 => self.page_515(prg.len(), slot),
+            LoneKind::M99 => self.page_99(prg.len(), slot),
+            // That byte is the new bank's already.
+            LoneKind::M175 => Some(if addr == 0xFFFC { self.reg(0) * 2 + 1 } else { self.prg_page(slot) }),
+            _ => Some(self.prg_page(slot)),
+        };
+        match page {
+            Some(page) => Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]),
+            None => None,
+        }
+    }
+
+    /// 553 has a buffer in place of ROM at $8000-$BFFF.
+    fn reads_constant(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.lone_reads_constant self.now addr }*/
+    {
+        match self.kind {
+            LoneKind::M553 => addr < 0xC000,
+            _ => false,
+        }
+    }
+
+    /// 452's RAM is at $8000-$FFFF alone.
+    fn has_low_ram(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_has_low_ram self.now }*/
+    {
+        match self.kind {
+            LoneKind::M452 => false,
+            _ => true,
+        }
+    }
+
+    /// Whether a write to $6000-$FFFF reaches RAM.
+    fn writes_ram(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.lone_writes_ram self.now addr }*/
+    {
+        if addr >= 0x8000 {
+            self.shows_ram(((addr as usize) >> 13) & 0x03)
+        } else {
+            self.writes_low_ram(addr)
+        }
+    }
+
+    fn writes_low_ram(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.lone_writes_low_ram self.now addr }*/
+    {
+        match self.kind {
+            LoneKind::M55 => addr >= 0x7000,
+            LoneKind::M51 | LoneKind::M51Pal | LoneKind::M283 | LoneKind::M452 => false,
+            LoneKind::M474 | LoneKind::M474Short => false,
+            LoneKind::M216 | LoneKind::M515 | LoneKind::M517 => false,
+            LoneKind::M53 | LoneKind::M170 | LoneKind::M428 => false,
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => false,
+            LoneKind::M354 | LoneKind::M354Wide => (self.reg(1) & 0x07) != 0x05,
+            _ => true,
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { prg_ram.new ≡ specs.lone_cpu_write_ram self.now prg_ram.old addr «data» }*/
+    {
+        if addr >= 0x6000 && !prg_ram.is_empty() && self.writes_ram(addr) {
+            let at = ((addr as usize) & self.ram_mask()) % prg_ram.len();
+            prg_ram[at] = data;
+        }
+    }
+
+    // ---- Registers ----
+
+    fn write_331(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_331 self.old addr «data» }*/
+    {
+        match addr >> 13 {
+            5 => self.regs[0] = data,
+            6 => self.regs[1] = data,
+            7 => self.regs[2] = data,
+            _ => {}
+        }
+    }
+
+    fn write_354(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_354 self.old addr «data» }*/
+    {
+        let high = if (addr & 0x1000) != 0 { 0x20 } else { 0 };
+        self.regs[0] = data;
+        self.regs[1] = high + ((addr & 0x001F) as u8);
+    }
+
+    /// Writes from $E000 on are for the RAM. The page writes the address as [1..B BBBB BBb.], twelve of its
+    /// sixteen bits. UNPINNED: that the last four of them are A3 to A0, so that the bank is on A8 to A1.
+    fn write_452(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_452 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 && addr < 0xE000 {
+            self.regs[0] = data;
+            self.regs[1] = ((addr >> 1) & 0x00FF) as u8;
+        }
+    }
+
+    fn write_400(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_400 self.old addr «data» }*/
+    {
+        if addr >= 0xC000 {
+            self.regs[0] = data;
+        } else if (addr & 0xF83F) == 0x7000 {
+            self.regs[1] = data;
+        } else if (addr & 0xF800) == 0x7800 {
+            self.regs[2] = data;
+        }
+    }
+
+    /// 51. On the board without a PAL, A15 and A14 high reach the first register's bit 4 as well.
+    fn write_51(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_51 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.regs[1] = data & 0x1F;
+            if addr >= 0xC000 {
+                match self.kind {
+                    LoneKind::M51 => self.regs[0] = (self.byte(0) & 0x02) + (data & 0x10),
+                    _ => {}
+                }
+            }
+        } else if addr >= 0x6000 {
+            self.regs[0] = data & 0x12;
+        }
+    }
+
+    /// 418, whose two latches hear A15 to A12 and A0. UNPINNED: which latch is at which address, for the
+    /// text beside the board's circuit diagram has them the other way round.
+    fn write_418(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_418 self.old addr «data» }*/
+    {
+        match addr & 0xF001 {
+            0x8001 => self.regs[0] = data,
+            0x9001 => self.regs[1] = data,
+            _ => {}
+        }
+    }
+
+    /// 216. UNPINNED: that the console's reset, which the diagram doesn't have, leaves the latches alone.
+    fn write_216(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_216 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.regs[0] = (addr & 0x000F) as u8;
+        } else if (addr & 0xF800) == 0x5000 {
+            self.regs[1] = data;
+        }
+    }
+
+    /// 244, whose byte says in bit 3 which register it is for. UNPINNED: that it hears all of
+    /// $8000-$FFFF; the game writes over its tables, at $8065-$80E4.
+    fn write_244(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_244 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            if (data & 0x08) == 0 { self.regs[0] = data; } else { self.regs[1] = data; }
+        }
+    }
+
+    /// 515's bank, and the two lines of its converter.
+    fn write_515(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_515 self.old addr «data» }*/
+    {
+        let high = data >> 7;
+        match addr & 0xE00F {
+            0x8000 => self.regs[0] = data,
+            0xC002 => {
+                self.regs[1] = 1 - high;
+                self.regs[3] = 0;
+            }
+            0xC003 => {
+                if self.reg(1) != 0 && self.reg(2) == 0 && high != 0 && self.reg(3) < 3 {
+                    self.regs[3] = self.byte(3) + 1;
+                }
+                self.regs[2] = high;
+            }
+            _ => {}
+        }
+    }
+
+    /// UNPINNED: that 53's first register doesn't lock itself, as one emulator has it.
+    fn write_53(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_53 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.regs[1] = data;
+        } else if addr >= 0x6000 {
+            self.regs[0] = data;
+        }
+    }
+
+    /// UNPINNED: that no other address does it.
+    fn write_170(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_170 self.old addr «data» }*/
+    {
+        if addr == 0x6502 || addr == 0x7000 {
+            self.regs[0] = (data & 0x40) << 1;
+        }
+    }
+
+    /// UNPINNED: that no other address does it.
+    fn write_175(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_175 self.old addr «data» }*/
+    {
+        if addr == 0x8000 {
+            self.regs[2] = data;
+        } else if addr == 0xA000 {
+            self.regs[0] = data & 0x0F;
+        }
+    }
+
+    fn write_428(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_428 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.regs[0] = data;
+        } else if addr >= 0x6000 {
+            match addr & 0x0003 {
+                1 => self.regs[1] = data,
+                2 => self.regs[2] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// The outer registers are at $6000-$6FFF by A0, until bit 7 of the second locks both. The game's latch stays
+    /// open.
+    fn write_500(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_write_500 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.regs[0] = data;
+        } else if addr >= 0x6000 && addr < 0x7000 && (self.reg(2) & 0x80) == 0 {
+            if (addr & 0x0001) == 0 { self.regs[1] = data; } else { self.regs[2] = data; }
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.lone_cpu_write_reg self.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.lone_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        self.cpu_write_ram(prg_ram, addr, data);
+        self.cpu_write_reg(addr, data);
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.lone_cpu_write_reg self.old addr «data» }*/
+    {
+        match self.kind {
+            LoneKind::M233 | LoneKind::M283 | LoneKind::M433 | LoneKind::M517 => {
+                if addr >= 0x8000 { self.regs[0] = data; }
+            }
+            LoneKind::M216 => self.write_216(addr, data),
+            LoneKind::M244 => self.write_244(addr, data),
+            LoneKind::M515 => self.write_515(addr, data),
+            LoneKind::M51 | LoneKind::M51Pal => self.write_51(addr, data),
+            LoneKind::M331 => self.write_331(addr, data),
+            LoneKind::M354 => if addr >= 0xF000 { self.write_354(addr, data); },
+            LoneKind::M354Wide => if addr >= 0xE000 { self.write_354(addr, data); },
+            LoneKind::M400 => self.write_400(addr, data),
+            LoneKind::M418 => self.write_418(addr, data),
+            LoneKind::M452 => self.write_452(addr, data),
+            LoneKind::M53 => self.write_53(addr, data),
+            LoneKind::M170 => self.write_170(addr, data),
+            LoneKind::M175 => self.write_175(addr, data),
+            LoneKind::M204 => if addr >= 0x8000 { self.regs[0] = (addr & 0x00FF) as u8; },
+            LoneKind::M428 => self.write_428(addr, data),
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => self.write_500(addr, data),
+            LoneKind::M551 => if (addr & 0xFFFC) == 0x4800 { self.regs[(addr & 0x0003) as usize] = data; },
+            _ => {}
+        }
+    }
+}

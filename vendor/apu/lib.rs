@@ -1,0 +1,304 @@
+//! The 2A03's sound: two pulses, triangle, noise, DMC and the frame counter.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/APU
+//! - https://www.nesdev.org/wiki/APU#Registers
+//! - https://www.nesdev.org/wiki/APU#Status
+//#![dialect(Rust)]
+//#![targets("x86_64-linux")]
+//#![total]
+
+pub mod dmc;
+pub mod envelope;
+pub mod frame;
+pub mod held;
+pub mod length;
+pub mod many;
+pub mod noise;
+pub mod pulse;
+pub mod state;
+pub mod sweep;
+pub mod triangle;
+
+use dmc::Dmc;
+use frame::FrameCounter;
+use noise::Noise;
+use pulse::Pulse;
+use triangle::Triangle;
+
+/// What each channel feeds its DAC on one CPU cycle. Mixing them is analog,
+/// so that is the host's job and these levels are output, not state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Levels {
+    /// 0-15 each.
+    pub pulse1: u8,
+    pub pulse2: u8,
+    pub triangle: u8,
+    pub noise: u8,
+    /// 0-127.
+    pub dmc: u8,
+}
+
+/// Every latch of the APU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Apu {
+    pub pal: bool,
+    /// Cycle parity from power-on: false on even CPU cycles (PUT),
+    /// true on odd CPU cycles (GET — the cycle on which pulse and DMC
+    /// timers tick/reload; see `crates/nes/src/dma.rt`).
+    /// https://www.nesdev.org/wiki/DMA
+    pub odd_cycle: bool,
+    pub pulse1: Pulse,
+    pub pulse2: Pulse,
+    pub triangle: Triangle,
+    pub noise: Noise,
+    pub dmc: Dmc,
+    pub frame: FrameCounter,
+    /// Clone CPU quirk (e.g. UMC UA6527 / UA6527P / UA6540): swaps pulse duty
+    /// cycles 1 (25%) and 2 (50%). Default `false` (Ricoh 2A03 / 2A07).
+    /// https://www.nesdev.org/wiki/APU_Pulse
+    /// https://www.nesdev.org/wiki/CPU_variants
+    pub swapped_duty: bool,
+/*    pub ghost noise_pal: { noise.pal ≡ pal },*/
+/*    pub ghost dmc_pal: { dmc.pal ≡ pal },*/
+/*    pub ghost frame_pal: { frame.pal ≡ pal },*/
+/*    pub ghost pulse1_ones: { pulse1.sweep.ones_complement ≡ true },*/
+/*    pub ghost pulse2_twos: { pulse2.sweep.ones_complement ≡ false },*/
+}
+
+impl Apu {
+    /// Power-on state with explicit clone `swapped_duty` parameter.
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    /// https://www.nesdev.org/wiki/CPU_variants
+    pub fn power_on_with_swapped_duty(pal: bool, swapped_duty: bool) -> Apu
+/*        ensures valid { specs.ApuValid result }*/
+/*        ensures sem { result ≡ specs.apu_power_on_swapped pal swapped_duty }*/
+    {
+        Apu {
+            pal,
+            odd_cycle: false,
+            pulse1: Pulse::power_on(true),
+            pulse2: Pulse::power_on(false),
+            triangle: Triangle::power_on(),
+            noise: Noise::power_on(pal),
+            dmc: Dmc::power_on(pal),
+            frame: FrameCounter::power_on(pal),
+            swapped_duty,
+        }
+    }
+
+    /// Power-on state with an explicit CPU/APU clock phase.
+    ///
+    /// GET and PUT cycles are the two halves of one APU cycle, and "the CPU
+    /// and APU randomly power into either of 2 alignments relative to each
+    /// other": "At power-on, whether the first CPU cycle is get or put is
+    /// random." https://www.nesdev.org/wiki/DMA
+    ///
+    /// With `get_first == false` this is `power_on_with_swapped_duty`, whose
+    /// first CPU cycle is a PUT cycle (`odd_cycle == false`). With
+    /// `get_first == true` the whole APU is half an APU cycle ahead: it is
+    /// the same state clocked once, so the first CPU cycle is a GET cycle and
+    /// every unit clocked by the APU (pulse, noise and DMC timers, the frame
+    /// counter) keeps its place relative to GET and PUT. In particular the
+    /// DMC timer still reloads on GET cycles (see `Dmc::power_on`), and the
+    /// frame counter is one CPU cycle further on, as a power-on `$4017`
+    /// write landing on a PUT cycle takes effect one cycle sooner
+    /// (https://www.nesdev.org/wiki/PPU_power_up_state,
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter).
+    /// The units' own power-on contents are not pinned on hardware; only
+    /// their phase relative to GET and PUT is. UNPINNED: that the APU is one
+    /// CPU cycle ahead rather than behind; no test checks it.
+    pub fn power_on_with_phase(pal: bool, swapped_duty: bool, get_first: bool) -> Apu
+/*        ensures valid { specs.ApuValid result }*/
+/*        ensures sem { result ≡ specs.apu_power_on_phase pal swapped_duty get_first }*/
+    {
+        let mut apu = Apu::power_on_with_swapped_duty(pal, swapped_duty);
+        if get_first {
+            apu.clock();
+        }
+        apu
+    }
+
+    /// Power-on state.
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    pub fn power_on(pal: bool) -> Apu
+/*        ensures valid { specs.ApuValid result }*/
+/*        ensures sem { result ≡ specs.apu_power_on pal }*/
+    {
+        Apu::power_on_with_swapped_duty(pal, false)
+    }
+
+    /// The reset line was asserted. Acts as writing $00 to $4015, resets the
+    /// triangle phase to 0, clears bits 6-1 of the DMC output level (leaving
+    /// bit 0 untouched), restarts the DMC's timer and output unit, leaves the
+    /// noise LFSR untouched, and re-applies the previous $4017 mode/inhibit.
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    pub fn reset(&mut self)
+/*        ensures valid { specs.ApuValid self.new }*/
+/*        ensures sem { self.new ≡ specs.apu_reset self.old }*/
+    {
+        self.write_status(0x00);
+        self.triangle.step = 0;
+        self.noise.reset(self.odd_cycle);
+        self.dmc.reset(self.odd_cycle);
+        self.frame.reset(self.odd_cycle);
+    }
+
+    /// Runs one CPU cycle.
+    /// Pulse timers run on every GET cycle (`odd_cycle == true`, every 2 CPU
+    /// cycles). Triangle, noise, and DMC timers decrement every CPU cycle;
+    /// noise and DMC start at an odd `timer_counter` (with `odd_cycle = false`
+    /// at power-on) and use even CPU-cycle tables, so their reloads occur on GET
+    /// cycles (`odd_cycle == true`).
+    /// https://www.nesdev.org/wiki/APU
+    pub fn clock(&mut self)
+/*        ensures valid { specs.ApuValid self.new }*/
+/*        ensures sem { self.new ≡ specs.apu_clock self.old }*/
+    {
+        // Triangle, noise, and DMC timers tick every CPU cycle (noise and DMC
+        // reload on GET cycles).
+        self.triangle.clock_timer();
+        self.noise.clock_timer();
+        self.dmc.clock_timer();
+
+        // Pulse timers tick on GET cycles (every other CPU cycle).
+        if self.odd_cycle {
+            self.pulse1.clock_timer();
+            self.pulse2.clock_timer();
+        }
+
+        // Advance the frame counter and dispatch quarter/half-frame clocks.
+        let tick = self.frame.clock(self.odd_cycle);
+        if tick.quarter {
+            self.pulse1.clock_quarter_frame();
+            self.pulse2.clock_quarter_frame();
+            self.triangle.clock_quarter_frame();
+            self.noise.clock_quarter_frame();
+        }
+        if tick.half {
+            self.pulse1.clock_half_frame();
+            self.pulse2.clock_half_frame();
+            self.triangle.clock_half_frame();
+            self.noise.clock_half_frame();
+        }
+
+        // Flush staged length-counter halt and reload updates.
+        self.pulse1.length.flush_pending(tick.half);
+        self.pulse2.length.flush_pending(tick.half);
+        self.triangle.length.flush_pending(tick.half);
+        self.noise.length.flush_pending(tick.half);
+
+        self.odd_cycle = !self.odd_cycle;
+    }
+
+    /// The CPU reads $4015 (`IF-D NT21`) and clears the frame interrupt flag.
+    /// Bit 5 is returned as 0 here; open bus is merged in `crates/nes`.
+    /// Does not clear the DMC interrupt flag.
+    /// https://www.nesdev.org/wiki/APU#Status
+    pub fn read_status(&mut self) -> u8
+/*        ensures { bit_and result 32 ≡ 0 }*/
+/*        ensures valid { specs.ApuValid self.new }*/
+/*        ensures sem { (self.new, result) ≡ specs.apu_read_status self.old }*/
+    {
+        let mut status = 0u8;
+        if self.pulse1.length.is_active() {
+            status |= 0x01;
+        }
+        if self.pulse2.length.is_active() {
+            status |= 0x02;
+        }
+        if self.triangle.length.is_active() {
+            status |= 0x04;
+        }
+        if self.noise.length.is_active() {
+            status |= 0x08;
+        }
+        if self.dmc.is_active() {
+            status |= 0x10;
+        }
+        if self.frame.irq_flag {
+            status |= 0x40;
+        }
+        if self.dmc.irq_flag {
+            status |= 0x80;
+        }
+        self.frame.clear_irq();
+        status
+    }
+
+    /// The CPU writes `data` to `addr` ($4000-$4013, $4015 or $4017).
+    /// https://www.nesdev.org/wiki/APU#Registers
+    pub fn write(&mut self, addr: u16, data: u8)
+/*        ensures valid { specs.ApuValid self.new }*/
+/*        ensures sem { self.new ≡ specs.apu_write self.old addr «data» }*/
+    {
+        if addr >= 0x4000 && addr <= 0x4003 {
+            self.pulse1.write(addr.wrapping_sub(0x4000), data);
+        } else if addr >= 0x4004 && addr <= 0x4007 {
+            self.pulse2.write(addr.wrapping_sub(0x4004), data);
+        } else if addr >= 0x4008 && addr <= 0x400B {
+            self.triangle.write(addr.wrapping_sub(0x4008), data);
+        } else if addr >= 0x400C && addr <= 0x400F {
+            self.noise.write(addr.wrapping_sub(0x400C), data);
+        } else if addr >= 0x4010 && addr <= 0x4013 {
+            self.dmc.write(addr.wrapping_sub(0x4010), data);
+        } else if addr == 0x4015 {
+            self.write_status(data);
+        } else if addr == 0x4017 {
+            self.frame.write(data, self.odd_cycle);
+        }
+    }
+
+    /// Writes $4015 (`---D NT21`) and clears the DMC interrupt flag.
+    /// https://www.nesdev.org/wiki/APU#Status
+    fn write_status(&mut self, data: u8)
+/*        ensures sem { self.new ≡ specs.apu_write_status self.old «data» }*/
+    {
+        self.pulse1.length.set_enabled((data & 0x01) != 0);
+        self.pulse2.length.set_enabled((data & 0x02) != 0);
+        self.triangle.length.set_enabled((data & 0x04) != 0);
+        self.noise.length.set_enabled((data & 0x08) != 0);
+        self.dmc.set_enabled((data & 0x10) != 0);
+    }
+
+    /// Whether the frame counter or the DMC is asserting IRQ.
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.apu_irq self.now }*/
+    {
+        (self.frame.irq_flag && !self.frame.irq_inhibit) || self.dmc.irq_flag
+    }
+
+    /// The address of the sample byte that the DMC needs now, if any. The
+    /// console halts the CPU, reads it and hands it to `dmc_supply`.
+    pub fn dmc_request(&self) -> Option<u16>
+/*        ensures sem { result ≡ specs.apu_dmc_request self.now }*/
+    {
+        self.dmc.request()
+    }
+
+    pub fn dmc_supply(&mut self, data: u8)
+/*        ensures valid { specs.ApuValid self.new }*/
+/*        ensures sem { self.new ≡ specs.apu_dmc_supply self.old «data» }*/
+    {
+        self.dmc.supply(data);
+    }
+
+    pub fn levels(&self) -> Levels
+/*        ensures {
+            (result.pulse1 ≤ 15)
+            × (result.pulse2 ≤ 15)
+            × (result.triangle ≤ 15)
+            × (result.noise ≤ 15)
+            × (result.dmc ≤ 127)
+        }*/
+/*        ensures sem { result ≡ specs.apu_levels self.now }*/
+    {
+        Levels {
+            pulse1: self.pulse1.output_for(self.swapped_duty),
+            pulse2: self.pulse2.output_for(self.swapped_duty),
+            triangle: self.triangle.output(),
+            noise: self.noise.output(),
+            dmc: self.dmc.output(),
+        }
+    }
+}

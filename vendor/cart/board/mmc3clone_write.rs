@@ -1,0 +1,500 @@
+//! The registers of the MMC3 clones of `mmc3clone.rt`, and what the CPU reads from them.
+//!
+//! | Board | What `regs` holds |
+//! |---|---|
+//! | 12 | 0: CHR A18 for each pattern table |
+//! | 121 | 0: place in the guard's array; 1: the last byte written to $8001, turned round; 2: the guard's index; 3 to 5: PRG banks at $A000, $C000 and $E000; 6: which of them stand in for the MMC3's; 8: outer bank |
+//! | 165 | 0, 1: the latch of either pattern table |
+//! | 195 | 0: the CHR page that placed the RAM |
+//! | 198, 199 | 0, 1: the MMC3's registers 6 and 7, all eight bits |
+//! | 208 | 0: PRG bank and mirroring; 1: the guard's index; 4 to 7: the guard's bytes |
+//! | 215 | 0: mode; 1: outer bank; 2: how the registers are scrambled |
+//! | 258 | 0: mode, as 215's |
+//! | 238 | 0: what the guard answers |
+//! | 249, 4.5 | 0: how the address lines are crossed |
+//! | 369 | 0: which game; 1, 2: mapper 40's counter, low byte first; 3: whether it counts; 4: the bank at $C000 |
+//! | 399 | 0, 1: CHR banks; 2, 3: PRG banks at $A000 and $C000 |
+//! | 219 | 0 to 3: PRG banks; 4 to 11: CHR banks; 12: CHR A14 to A16 for the next one; 13: index; 14: outer bank, and in bit 7 whether these registers count |
+//#![dialect(Rust)]
+
+use super::mmc3clone::{Mmc3Clone, Mmc3CloneKind};
+use super::paged::reverse6;
+use super::bank_offset;
+
+const PRG_8K: usize = 8192;
+/// Where the RAM at $5000-$5FFF follows the RAM at $6000-$7FFF.
+const LOW_RAM: usize = 8192;
+
+/// 208's table: what the board adds to a byte on its way into the guard. The wiki gives all 256
+/// values; they are these gates.
+fn guard_208(index: u8) -> u8
+/*    ensures sem { result ≡ specs.mmc3clone_guard_208 index }*/
+{
+    let lines = ((index & 0x01) << 4) | ((index & 0x02) << 5) | ((index & 0x10) >> 1) | ((index & 0x80) >> 7);
+    match index & 0x48 {
+        0x00 => 0x59,
+        0x08 => lines ^ 0x59,
+        0x40 => lines,
+        _ => 0,
+    }
+}
+
+/// 121: the register that an index sends the guarded byte to, 3, 4 or 5; 1 for an index that
+/// turns all three off, and 0 for one that does nothing.
+fn place_121(index: u8, value: u8) -> u8
+/*    ensures sem { result ≡ specs.mmc3clone_place_121 index value }*/
+{
+    match index {
+        0x2A => 3,
+        0x28 => 4,
+        0x20 | 0x26 | 0x29 | 0x2B | 0x3C | 0x3F => 5,
+        0x2C => if value != 0 { 5 } else { 0 },
+        0x2F => 0,
+        _ => 1,
+    }
+}
+
+/// 215: the register that an address reaches, both as A14, A13 and A0.
+fn unscrambled_place(mode: u8, place: usize) -> u16
+/*    requires inside { place < 8 }*/
+/*    ensures small { result < 8 }*/
+/*    ensures sem { result ≡ specs.mmc3clone_unscrambled_place mode place }*/
+{
+    let first: [u16; 8] = [3, 2, 0, 4, 1, 5, 6, 7];
+    let third: [u16; 8] = [5, 0, 1, 2, 3, 7, 6, 4];
+    let fourth: [u16; 8] = [3, 1, 0, 4, 2, 5, 6, 7];
+    match mode & 0x07 {
+        1 => first[place] & 0x07,
+        3 => third[place] & 0x07,
+        4 => fourth[place] & 0x07,
+        _ => (place as u16) & 0x07,
+    }
+}
+
+/// 215: the MMC3's own number for the bank register that a byte written to $8000 names.
+fn unscrambled_index(mode: u8, index: u8) -> u8
+/*    requires inside { index < 8 }*/
+/*    ensures sem { result ≡ specs.mmc3clone_unscrambled_index mode index }*/
+{
+    let first: [u8; 8] = [0, 2, 6, 1, 7, 3, 4, 5];
+    let second: [u8; 8] = [0, 5, 4, 1, 7, 2, 6, 3];
+    let third: [u8; 8] = [0, 6, 3, 7, 5, 2, 4, 1];
+    let fourth: [u8; 8] = [0, 2, 5, 3, 6, 1, 7, 4];
+    match mode & 0x07 {
+        1 => first[index as usize],
+        2 => second[index as usize],
+        3 => third[index as usize],
+        4 => fourth[index as usize],
+        _ => index,
+    }
+}
+
+/// 238: the guard's answer to a byte.
+fn guard_238(data: u8) -> u8
+/*    ensures sem { result ≡ specs.mmc3clone_guard_238 «data» }*/
+{
+    match data & 0x03 { 0 => 0, 3 => 3, _ => 2 }
+}
+
+/// 258: the lower half of the guard's byte at an address; nothing drives the upper.
+fn guard_258(addr: u16) -> u8
+/*    ensures sem { result ≡ specs.mmc3clone_guard_258 addr }*/
+{
+    match addr & 0x0007 { 3 => 1, 4 => 2, 5 => 4, 6 => 0x0F, _ => 0 }
+}
+
+/// 219: bits 5 to 2, the other way round.
+fn reverse4(v: u8) -> u8
+/*    ensures sem { result ≡ specs.mmc3clone_reverse4 v }*/
+{
+    ((v >> 5) & 0x01) | ((v >> 3) & 0x02) | ((v >> 1) & 0x04) | ((v & 0x04) << 1)
+}
+
+impl Mmc3Clone {
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.mmc3clone_read_rom self.now prg.now addr }*/
+    {
+        if prg.is_empty() {
+            return None;
+        }
+        let page = self.prg_page(((addr as usize) >> 13) & 0x03);
+        Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+    }
+
+    /// Whether 369 runs its game for mapper 40, which has ROM at $6000 too.
+    fn game_40(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_game_40 self.now }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => self.byte(0) == 0x13,
+            _ => false,
+        }
+    }
+
+    /// Whether the board has 4 KiB of RAM at $5000-$5FFF, which the header counts with the rest.
+    fn has_low_ram(&self, len: usize) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_has_low_ram self.now len }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M195 | Mmc3CloneKind::M198 | Mmc3CloneKind::M199 => len >= LOW_RAM + 4096,
+            _ => false,
+        }
+    }
+
+    /// What answers at $4020-$5FFF. 12 has one bit there, which its page says is set for Chinese
+    /// text on every known cartridge. UNPINNED: that 1 means Chinese; that a second array of 121,
+    /// which its page knows from an emulator only, doesn't exist.
+    fn guard_read(&self, addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.mmc3clone_guard_read self.now addr }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M12 => {
+                if (addr & 0xE100) == 0x4100 { Some((((addr >> 8) as u8) & 0xFE) | 0x01) } else { None }
+            }
+            Mmc3CloneKind::M121 => {
+                if (addr & 0xF000) != 0x5000 {
+                    None
+                } else {
+                    match self.byte(0) & 0x03 { 2 => Some(0x42), 3 => Some(0x00), _ => Some(0x83) }
+                }
+            }
+            Mmc3CloneKind::M208 => {
+                if (addr & 0xF800) == 0x5800 && self.byte(15) != 1 {
+                    Some(self.byte(4 + ((addr & 0x0003) as usize)))
+                } else {
+                    None
+                }
+            }
+            Mmc3CloneKind::M238 => Some(self.byte(0)),
+            Mmc3CloneKind::M258 => if addr >= 0x5000 { Some((((addr >> 8) as u8) & 0xF0) | guard_258(addr)) } else { None },
+            _ => None,
+        }
+    }
+
+    /// Whether the guard is at $6000-$7FFF too, where the others have RAM.
+    fn guarded_ram(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_guarded_ram self.now }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M238 => true,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.mmc3clone_cpu_read self.now prg.now prg_ram.now addr }*/
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr >= 0x6000 && !self.guarded_ram() {
+            if self.game_40() {
+                if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, 0x0E, addr)]) }
+            } else {
+                self.mmc3.cpu_read(prg, prg_ram, addr)
+            }
+        } else if addr >= 0x5000 && self.has_low_ram(prg_ram.len()) {
+            Some(prg_ram[LOW_RAM + ((addr & 0x0FFF) as usize)])
+        } else {
+            self.guard_read(addr)
+        }
+    }
+
+    fn put_121(&mut self, place: usize, value: u8, flag: u8)
+/*        requires inside { place < 16 }*/
+/*        ensures sem { self.new ≡ specs.mmc3clone_guarded_121 self.old place value flag }*/
+    {
+        self.regs[place] = value;
+        self.regs[6] = self.byte(6) | flag;
+    }
+
+    /// 121: what an index does with the guarded byte.
+    fn apply_121(&mut self, index: u8, value: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_apply_121 self.old index value }*/
+    {
+        let place = place_121(index, value);
+        if place == 3 {
+            self.put_121(3, value, 0x01);
+        } else if place == 4 {
+            self.put_121(4, value, 0x02);
+        } else if place == 5 {
+            self.put_121(5, value, 0x04);
+        } else if place == 1 {
+            self.regs[6] = 0;
+        }
+    }
+
+    fn write_121(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_121 self.old addr «data» }*/
+    {
+        if (addr & 0xF000) == 0x5000 {
+            self.regs[0] = data & 0x03;
+            if (addr & 0xF180) == 0x5180 {
+                self.regs[8] = data;
+            }
+        } else if (addr & 0xE003) == 0x8001 {
+            let value = reverse6(data);
+            self.regs[1] = value;
+            let index = self.byte(2);
+            if index == 0x26 || index == 0x28 || index == 0x2A {
+                self.apply_121(index, value);
+            }
+        } else if (addr & 0xE003) == 0x8003 {
+            self.regs[2] = data & 0x3F;
+            let value = self.byte(1);
+            self.apply_121(data & 0x3F, value);
+        }
+    }
+
+    fn write_208(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_208 self.old addr «data» }*/
+    {
+        if self.byte(15) == 1 {
+            return;
+        }
+        if (addr & 0xD800) == 0x4800 {
+            self.regs[0] = data;
+        } else if (addr & 0xF800) == 0x5000 {
+            self.regs[1] = data;
+        } else if (addr & 0xF800) == 0x5800 {
+            let mixed = data ^ guard_208(self.byte(1));
+            self.regs[4 + ((addr & 0x0003) as usize)] = mixed;
+        }
+    }
+
+    /// 219's second set of registers, behind the same two addresses as the MMC3's.
+    fn write_second(&mut self, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_second self.old «data» }*/
+    {
+        let index = self.byte(13);
+        let high = (self.byte(12) & 0x07) << 4;
+        if (index & 0x30) == 0x20 {
+            let which = (index & 0x07) as usize;
+            if which >= 3 && which <= 6 {
+                self.regs[6 - which] = reverse4(data);
+            }
+        } else if (index & 0x39) == 0x08 || (index & 0x31) == 0x10 {
+            self.regs[12] = data & 0x07;
+        } else if (index & 0x39) == 0x09 {
+            let which = (index >> 1) & 0x03;
+            self.regs[4 + (which as usize)] = (data >> 1) | (which & 0x01) | high;
+        } else if (index & 0x31) == 0x11 {
+            self.regs[8 + (((index >> 2) & 0x03) as usize)] = (data >> 1) | high;
+        }
+    }
+
+    /// UNPINNED: that 219 compares A15 and A13 too for its outer bank, which its page doesn't
+    /// say, and that the MMC3 misses the writes meant for the second set.
+    fn write_219(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_219 self.old addr «data» }*/
+    {
+        let kept = self.byte(14);
+        if (addr & 0xF003) == 0x5002 {
+            self.regs[14] = (kept & 0xFE) | (data & 0x01);
+        } else if (addr & 0xF003) == 0x5003 {
+            self.regs[14] = (kept & 0xFD) | ((data & 0x20) >> 4);
+        } else if (addr & 0xE003) == 0x8002 {
+            self.regs[13] = data;
+            self.regs[14] = (kept & 0x7F) | ((data & 0x20) << 2);
+        } else if (addr & 0xE001) == 0x8000 {
+            self.regs[13] = data;
+        } else if (addr & 0xE001) == 0x8001 && (kept & 0x80) != 0 {
+            self.write_second(data);
+        }
+    }
+
+    /// 369: the outer register, and those of mapper 40. UNPINNED: that A13 has to be low for the
+    /// first, where the page's mask leaves the line out: one of the games has RAM at $6000, and
+    /// its writes there would pick another.
+    fn write_369(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_369 self.old addr «data» }*/
+    {
+        let ours = self.game_40();
+        if (addr & 0xE100) == 0x4100 {
+            self.regs[0] = data;
+        } else if ours {
+            match addr & 0xE000 {
+                0x8000 => {
+                    self.regs[1] = 0;
+                    self.regs[2] = 0;
+                    self.regs[3] = 0;
+                }
+                0xA000 => self.regs[3] = 1,
+                0xE000 => self.regs[4] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// 399: bit 7 says which of the two banks.
+    fn write_399(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_399 self.old addr «data» }*/
+    {
+        let which = (data >> 7) as usize;
+        match addr & 0xE001 {
+            0x8000 => self.regs[which] = data,
+            0x8001 => self.regs[2 + which] = data,
+            _ => {}
+        }
+    }
+
+    /// What a board keeps for itself of a write, whether or not its MMC3 takes it too.
+    fn write_beside(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc3clone_write_beside self.old addr «data» }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M12 => if (addr & 0xE100) == 0x4100 { self.regs[0] = data; },
+            Mmc3CloneKind::M121 => self.write_121(addr, data),
+            Mmc3CloneKind::M198 | Mmc3CloneKind::M199 => {
+                let select = self.mmc3.bank_select & 0x07;
+                if (addr & 0xE001) == 0x8001 && select >= 6 {
+                    self.regs[(select & 0x01) as usize] = data;
+                }
+            }
+            Mmc3CloneKind::M208 => self.write_208(addr, data),
+            Mmc3CloneKind::M215 => {
+                match addr & 0xF007 {
+                    0x5000 => self.regs[0] = data,
+                    0x5001 => self.regs[1] = data,
+                    0x5007 => self.regs[2] = data,
+                    _ => {}
+                }
+            }
+            Mmc3CloneKind::M219 => self.write_219(addr, data),
+            Mmc3CloneKind::M238 => if addr < 0x8000 { self.regs[0] = guard_238(data); },
+            Mmc3CloneKind::M258 => if (addr & 0xF007) == 0x5000 { self.regs[0] = data; },
+            Mmc3CloneKind::M369 => self.write_369(addr, data),
+            Mmc3CloneKind::M399 => self.write_399(addr, data),
+            Mmc3CloneKind::M249 | Mmc3CloneKind::T9552 => if (addr & 0xF000) == 0x5000 { self.regs[0] = data; },
+            _ => {}
+        }
+    }
+
+    /// Whether the MMC3 takes a write: while 219's second set counts, $8000 and $8001 are its,
+    /// and 399's are always. UNPINNED: that 369's misses those of the game for mapper 40.
+    fn seen(&self, addr: u16, data: u8) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_seen self.now addr «data» }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M219 => {
+                if (addr & 0xE003) == 0x8002 {
+                    (data & 0x20) == 0
+                } else {
+                    (addr & 0xE000) != 0x8000 || !self.has(14, 0x80)
+                }
+            }
+            Mmc3CloneKind::M369 => addr < 0x8000 || !self.game_40(),
+            Mmc3CloneKind::M399 => (addr & 0xE000) != 0x8000,
+            Mmc3CloneKind::M238 => addr >= 0x8000,
+            _ => true,
+        }
+    }
+
+    /// The address that the MMC3 sees for a write to `addr`.
+    fn wired_addr(&self, addr: u16) -> u16
+/*        ensures sem { result ≡ specs.mmc3clone_wired_addr self.now addr }*/
+    {
+        if addr < 0x8000 {
+            return addr;
+        }
+        match self.kind {
+            // The guard's index goes on to $8000.
+            Mmc3CloneKind::M121 => if (addr & 0xE003) == 0x8003 { 0x8000 } else { addr },
+            Mmc3CloneKind::M215 => {
+                let place = unscrambled_place(self.byte(2), (((addr >> 12) & 0x0006) | (addr & 0x0001)) as usize);
+                0x8000 + ((place & 0x0006) << 12) + (place & 0x0001)
+            }
+            Mmc3CloneKind::M263 => (addr & 0xE000) + ((addr >> 12) & 0x0001),
+            Mmc3CloneKind::M325 => {
+                let second = if (addr & 0x4000) != 0 { (addr >> 2) & 0x0001 } else { 0 };
+                (addr & 0xE000) + (((addr >> 3) & 0x0001) | second)
+            }
+            _ => addr,
+        }
+    }
+
+    /// The byte that it sees there. `at`: the address that it sees.
+    fn wired_data(&self, at: u16, data: u8) -> u8
+/*        ensures sem { result ≡ specs.mmc3clone_wired_data self.now at «data» }*/
+    {
+        if at < 0x8000 {
+            return data;
+        }
+        match self.kind {
+            Mmc3CloneKind::M215 => {
+                if (at & 0xE001) == 0x8000 {
+                    (data & 0xC0) | unscrambled_index(self.byte(2), data & 0x07)
+                } else {
+                    data
+                }
+            }
+            Mmc3CloneKind::M263 => {
+                (data & 0xD8) | ((data & 0x20) >> 4) | ((data & 0x04) << 3) | ((data & 0x02) >> 1) | ((data & 0x01) << 2)
+            }
+            _ => data,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.mmc3clone_cpu_write_board self.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.mmc3clone_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        let seen = self.seen(addr, data);
+        let at = self.wired_addr(addr);
+        let value = self.wired_data(at, data);
+        self.write_beside(addr, data);
+        if addr >= 0x5000 && addr < 0x6000 && self.has_low_ram(prg_ram.len()) {
+            prg_ram[LOW_RAM + ((addr & 0x0FFF) as usize)] = data;
+        }
+        if seen {
+            self.mmc3.cpu_write(prg_ram, at, value);
+        }
+    }
+
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_irq self.now }*/
+    {
+        self.mmc3.irq() || self.due_40()
+    }
+
+    /// 369: mapper 40's interrupt is the thirteenth bit of its counter, which takes it back after
+    /// as many cycles more.
+    fn due_40(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3clone_due_40 self.now }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => self.has(2, 0x10),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn count_40(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc3clone_count_40 self.old }*/
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => {
+                if self.byte(3) != 0 {
+                    let low = self.byte(1).wrapping_add(1);
+                    self.regs[1] = low;
+                    if low == 0 {
+                        self.regs[2] = self.byte(2).wrapping_add(1) & 0x1F;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc3clone_cpu_clock self.old }*/
+    {
+        self.mmc3.cpu_clock();
+        self.count_40();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.mmc3clone_ppu_addr self.old addr }*/
+    {
+        self.place = ((addr >> 10) & 0x07) as u8;
+        self.mmc3.ppu_addr(addr);
+    }
+}

@@ -1,0 +1,291 @@
+//! APU frame counter ($4017): 4-step and 5-step sequences for NTSC and PAL.
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_Frame_Counter
+//#![dialect(Rust)]
+
+/// Clocks emitted by the frame counter on one CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameTick {
+    pub quarter: bool,
+    pub half: bool,
+}
+
+impl FrameTick {
+    pub fn none() -> FrameTick
+/*        ensures sem { result ≡ specs.frame_tick_none }*/
+    {
+        FrameTick { quarter: false, half: false }
+    }
+}
+
+/// Frame counter state, clocked every CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameCounter {
+    pub pal: bool,
+    /// False = 4-step mode, true = 5-step mode ($4017 bit 7).
+    pub five_step: bool,
+    /// Interrupt inhibit flag ($4017 bit 6).
+    pub irq_inhibit: bool,
+    /// Frame interrupt flag (read in $4015 bit 6, cleared on PUT->GET after
+    /// reading $4015, or when IRQ inhibit is written).
+    pub irq_flag: bool,
+    /// Deferred clear of `irq_flag` requested by reading $4015; takes effect
+    /// on the next PUT->GET transition (when `!odd_cycle` finishes).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub irq_clear_pending: bool,
+    /// CPU cycles elapsed since the last sequence reset (0 before first tick).
+    /// Always strictly below the current mode's reset point:
+    /// NTSC 4-step 29830, NTSC 5-step 37282, PAL 4-step 33254, PAL 5-step 41566.
+    pub cycle: u32,
+    /// Pending mode from a recent write to $4017.
+    pub pending_mode: Option<bool>,
+    /// CPU cycles remaining until the pending $4017 write resets the counter (3 or 4). The
+    /// clocks of a write with bit 7 come one cycle before.
+    pub pending_delay: u8,
+/*    pub ghost cycle_bound: {
+        cycle ≤ cond pal (cond five_step 41565 33253) (cond five_step 37281 29829)
+    },*/
+/*    pub ghost pending_delay_bound: { pending_delay ≤ 4 },*/
+}
+
+impl FrameCounter {
+    pub fn power_on(pal: bool) -> FrameCounter
+/*        ensures sem { result ≡ specs.frame_power_on pal }*/
+    {
+        FrameCounter {
+            pal,
+            five_step: false,
+            irq_inhibit: false,
+            irq_flag: false,
+            irq_clear_pending: false,
+            cycle: 0,
+            pending_mode: None,
+            pending_delay: 0,
+        }
+    }
+
+    /// Re-applies the last written $4017 mode/inhibit on reset, with the same
+    /// 3- or 4-cycle delay depending on APU cycle parity.
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn reset(&mut self, odd_cycle: bool)
+/*        ensures sem { self.new ≡ specs.frame_reset self.old odd_cycle }*/
+    {
+        self.irq_flag = false;
+        self.irq_clear_pending = false;
+        self.pending_mode = Some(self.five_step);
+        // The same delay as a `$4017` write (see `write`). UNPINNED on hardware:
+        // both 2/3 and 4/5 pass `apu_reset` and `09.reset_timing.nes`;
+        // `tests/test_pin_apu.py::FrameCounterResetDelayPinTests::test_frame_counter_reset_delay_both_parities`
+        // checks 3 (even) and 4 (odd) (docs/pinning.md).
+        self.pending_delay = if odd_cycle { 4 } else { 3 };
+    }
+
+    /// Writes $4017 (`MI-- ----`).
+    /// If the write occurs on a PUT cycle (`odd_cycle == false`, even CPU
+    /// cycle from power-on), the reset takes effect 3 CPU cycles later; on a
+    /// GET cycle (`odd_cycle == true`, odd CPU cycle), 4 CPU cycles later.
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn write(&mut self, data: u8, odd_cycle: bool)
+/*        ensures sem { self.new ≡ specs.frame_write self.old «data» odd_cycle }*/
+    {
+        self.irq_inhibit = (data & 0x40) != 0;
+        if self.irq_inhibit {
+            self.irq_flag = false;
+            self.irq_clear_pending = false;
+        }
+        self.pending_mode = Some((data & 0x80) != 0);
+        // Pinned both ways by hardware tests: 2/3 fails 17 HW tests, and 4/5
+        // (run unproved) fails 12 HW tests including `apu_test/rom_singles/4-jitter.nes`,
+        // `5-len_timing.nes`, `6-irq_flag_timing.nes`, `blargg_apu_2005.07.30/04-08,10`,
+        // and `pal_apu_tests/04-05` (docs/pinning.md).
+        self.pending_delay = if odd_cycle { 4 } else { 3 };
+    }
+
+    /// Schedules clearing the frame interrupt flag on the next PUT->GET
+    /// boundary (side effect of reading $4015).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn clear_irq(&mut self)
+/*        ensures sem { self.new ≡ specs.frame_clear_irq self.old }*/
+    {
+        self.irq_clear_pending = true;
+    }
+
+    /// Advances the frame counter by one CPU cycle.
+    /// `odd_cycle` is false on PUT cycles (transitioning PUT->GET) and true
+    /// on GET cycles (transitioning GET->PUT).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn clock(&mut self, odd_cycle: bool) -> FrameTick
+/*        ensures sem { (self.new, result) ≡ specs.frame_clock self.old odd_cycle }*/
+    {
+        let mut tick = FrameTick::none();
+
+        if !odd_cycle && self.irq_clear_pending {
+            self.irq_flag = false;
+            self.irq_clear_pending = false;
+        }
+
+        let next_cycle = self.cycle.wrapping_add(1);
+        let step_tick = if self.pal {
+            self.step_pal(next_cycle)
+        } else {
+            self.step_ntsc(next_cycle)
+        };
+        tick.quarter = step_tick.quarter;
+        tick.half = step_tick.half;
+
+        if let Some(new_five_step) = self.pending_mode {
+            if self.pending_delay > 0 {
+                self.pending_delay = self.pending_delay.wrapping_sub(1);
+            }
+            // Bit 7 "also generates" both clocks, and they come one cycle before the counter's
+            // reset, as the sequence's last step does: on a PUT cycle, like every clock in the
+            // page's tables. So a write whose clock meets a step clocks the units once, which
+            // x0000's `test_apu_2` (tests 1, 5 and 11) needs. The cycle was read off the 2A03's
+            // transistor netlist (Visual 2A03) at both parities. UNPINNED for the 2A07.
+            // https://www.nesdev.org/wiki/APU_Frame_Counter
+            if self.pending_delay == 1 && new_five_step {
+                tick.quarter = true;
+                tick.half = true;
+            }
+            if self.pending_delay == 0 {
+                self.pending_mode = None;
+                self.five_step = new_five_step;
+                self.cycle = 0;
+            }
+        }
+
+        tick
+    }
+
+    /// NTSC step schedule in CPU cycles (2x the wiki's APU cycle numbers).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    fn step_ntsc(&mut self, next_cycle: u32) -> FrameTick
+/*        requires { next_cycle ≤ cond self.old.five_step 37282 29830 }*/
+/*        ensures sem { (self.new, result) ≡ specs.frame_step_ntsc (specs.frame_with_cycle self.old next_cycle) }*/
+    {
+        let mut tick = FrameTick::none();
+        let mut out_cycle = next_cycle;
+        match next_cycle {
+            // UNPINNED by the test ROMs, which 7456 and 7458 pass too. This and the steps below
+            // were read off the 2A03's transistor netlist (docs/pinning.md), and
+            // `tests/test_apu.py::test_ntsc_4step_exact_timings` holds them.
+            7457 => {
+                tick.quarter = true;
+            }
+            14913 => {
+                tick.quarter = true;
+                tick.half = true;
+            }
+            22371 => {
+                tick.quarter = true;
+            }
+            29828 => {
+                // $4015.6 reads 1 on 29828 and 29829 even when irq_inhibit is set,
+                // then clears on 29830 if inhibited; /IRQ stays gated by !irq_inhibit.
+                // Settled by AccuracyCoin `Frame Counter IRQ` tests J-M (passes;
+                // see docs/compare-probes.md p07_frame_irq_inhibit). The wiki's
+                // table wording ("set if interrupt inhibit flag is clear") omits
+                // this 2-cycle quirk.
+                // https://www.nesdev.org/wiki/APU_Frame_Counter
+                if !self.five_step {
+                    self.irq_flag = true;
+                }
+            }
+            29829 => {
+                if !self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                    self.irq_flag = true;
+                }
+            }
+            29830 => {
+                if !self.five_step {
+                    self.irq_flag = !self.irq_inhibit;
+                    out_cycle = 0;
+                }
+            }
+            37281 => {
+                if self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                }
+            }
+            37282 => {
+                if self.five_step {
+                    out_cycle = 0;
+                }
+            }
+            _ => {}
+        }
+        self.cycle = out_cycle;
+        tick
+    }
+
+    /// PAL step schedule in CPU cycles (2x the wiki's PAL APU cycle numbers).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    fn step_pal(&mut self, next_cycle: u32) -> FrameTick
+/*        requires { (self.old.pal ≡ true) × (next_cycle ≤ cond self.old.five_step 41566 33254) }*/
+/*        ensures sem { (self.new, result) ≡ specs.frame_step_pal (specs.frame_with_cycle self.old next_cycle) }*/
+    {
+        let mut tick = FrameTick::none();
+        let mut out_cycle = next_cycle;
+        match next_cycle {
+            // UNPINNED: 8312 and 8314 pass every hardware test; checked by
+            // `tests/test_apu.py::test_pal_4step_exact_timings` (docs/pinning.md).
+            8313 => {
+                tick.quarter = true;
+            }
+            16627 => {
+                tick.quarter = true;
+                tick.half = true;
+            }
+            // UNPINNED: 24938 and 24940 pass every hardware test; checked by
+            // `tests/test_apu.py::test_pal_4step_exact_timings` (docs/pinning.md).
+            24939 => {
+                tick.quarter = true;
+            }
+            // Pinned both ways by `pal_apu_tests`: 33251 fails six PAL test ROMs,
+            // and removing this arm (first setting `irq_flag` at 33253, run unproved)
+            // fails seven (`04-08, 10-11`) (docs/pinning.md).
+            33252 => {
+                // Mirror NTSC 4-step inhibit flag timing on PAL.
+                // UNPINNED with irq_inhibit set: `pal_apu_tests/07.irq_flag_timing.a`
+                // only tests `$4017 = $00`, and `03.irq_flag.a` does not probe
+                // cycles 33252/33253.
+                // https://www.nesdev.org/wiki/APU_Frame_Counter
+                if !self.five_step {
+                    self.irq_flag = true;
+                }
+            }
+            33253 => {
+                if !self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                    self.irq_flag = true;
+                }
+            }
+            33254 => {
+                if !self.five_step {
+                    self.irq_flag = !self.irq_inhibit;
+                    out_cycle = 0;
+                }
+            }
+            // Pinned both ways by `pal_apu_tests/06.len_timing_mode1.nes`: 41564 fails
+            // `#4`, and moving the tick to 41566 (run unproved) fails `#5` (docs/pinning.md).
+            41565 => {
+                if self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                }
+            }
+            41566 => {
+                if self.five_step {
+                    out_cycle = 0;
+                }
+            }
+            _ => {}
+        }
+        self.cycle = out_cycle;
+        tick
+    }
+}

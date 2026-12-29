@@ -1,0 +1,501 @@
+//! Loops in which a program waits for the next frame and stirs a random
+//! number meanwhile. They are never at rest, so `block` can't skip them as it
+//! skips other waits, and a third of all instructions may be theirs.
+//!
+//! A round is known by its bytes. As many rounds as fit are taken at once, and
+//! leave everything as they do one by one: memory, registers, flags and the
+//! latches of the last instruction. `specs/BlockStir.antt` says so.
+//#![dialect(Rust)]
+
+/*ghost { from native.List use get_elem?, set };*/
+/*ghost { from std.Option use some };*/
+
+use crate::block::{Map, Regs};
+use crate::block_ops::{implied, load, shift};
+use crate::decode;
+
+/// Called where a program has just jumped back to `r.pc`, in a run that goes
+/// on until the cycle `stop` is over: runs the loop that begins there as often
+/// as it fits in, if it is one of those below.
+#[inline(always)]
+pub(crate) fn stir(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], map: &Map, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires calm { specs.block.calm map.now.irq r.old.p ≡ true }*/
+/*    ensures {
+        specs.block_stir.Stirred (specs.block.env prg.now map.now) stop r.old ram.old r.new ram.new
+    }*/
+{
+    let at = place(prg, map, r.pc);
+    if at >= prg.len() {
+        return;
+    }
+    let first = prg[at];
+    let third = prg[at + 2];
+    if first == 0xE6 {
+        let fifth = prg[at + 4];
+        if third == 0x18 {
+            count(r, ram, prg, at, stop);
+        } else if fifth == 0xC9 {
+            spin(r, ram, prg, at, stop);
+        } else {
+            tick(r, ram, prg, at, stop);
+        }
+    } else if first == 0x20 {
+        called(r, ram, prg, map, at, stop);
+    } else if first == 0xA5 && third == 0x05 {
+        roll(r, ram, prg, at, stop);
+    }
+}
+
+/// Where in `prg` the program is that begins at `pc`, if 36 bytes of it are plain
+/// and in one page, or else the end of `prg`. The loops are shorter than that.
+#[inline(always)]
+fn place(prg: &[u8], map: &Map, pc: u32) -> usize
+/*    requires { pc < 65536 }*/
+/*    ensures inside { result < length prg.now → result + 35 < length prg.now }*/
+/*    ensures lies {
+        result < length prg.now → specs.block_stir.Lies (specs.block.env prg.now map.now) pc result
+    }*/
+{
+    if pc < 0x8000 || pc % 0x1000 > 0xFDC || pc + 35 >= map.top {
+        return prg.len();
+    }
+    let page = map.prg[(pc / 0x1000 % 8) as usize] as usize;
+    let at = page.wrapping_add((pc % 0x1000) as usize);
+    if at >= prg.len() || prg.len() - at < 36 {
+        return prg.len();
+    }
+    at
+}
+
+/// Whether the four bytes from `i` after `at` on are those of `word`, the first
+/// lowest.
+#[inline(always)]
+fn four(prg: &[u8], at: usize, i: usize, word: u32) -> bool
+/*    requires { (at + 35 < length prg.now) × (i ≤ 32) }*/
+/*    ensures { result ≡ true → specs.block_stir.Four prg.now at i word }*/
+{
+    let low = prg[at + i] as u32 + prg[at + (i + 1)] as u32 * 0x100;
+    let high = prg[at + (i + 2)] as u32 + prg[at + (i + 3)] as u32 * 0x100;
+    low + high * 0x1_0000 == word
+}
+
+/// Whether a round of `count` is at `at`.
+fn counts(prg: &[u8], at: usize, pc: u32, x: u32, y: u32) -> bool
+/*    requires { (at + 35 < length prg.now) × (pc < 65536) × (x < 256) × (y < 256) }*/
+/*    ensures { result ≡ true → specs.block_stir.Counts prg.now at pc x y }*/
+{
+    if !four(prg, at, 0, 0xA518_00E6 + x * 0x100) {
+        return false;
+    }
+    if !four(prg, at, 4, 0x8500_6500 + x + y * 0x1_0000) {
+        return false;
+    }
+    four(prg, at, 8, 0x4C00 + x + pc * 0x1_0000)
+}
+
+/// `inc x; clc; lda x; adc y; sta x; jmp` in 19 cycles: the byte at `x` grows by
+/// one more than the byte at `y`.
+fn count(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires inside { at + 35 < length prg.now }*/
+/*    ensures {
+        specs.block_stir.StirredAt prg.now at stop r.old ram.old r.new ram.new
+    }*/
+{
+    let x = prg[at + 1] as u32;
+    let y = prg[at + 6] as u32;
+    if r.t > stop || x == y || !counts(prg, at, r.pc, x, y) {
+        return;
+    }
+    let rounds = (stop - r.t) / 19;
+    if rounds == 0 {
+        return;
+    }
+    count_on(r, ram, x, y, rounds - 1);
+}
+
+/// What `more` rounds of `count` and one after them leave.
+fn count_on(r: &mut Regs, ram: &mut [u8; 2048], x: u32, y: u32, more: u32)
+/*    requires fine { specs.block_stage.Fine r.old }*/
+/*    requires small { (x < 256) × (y < 256) × (r.old.t + (more + 1) * 19 < 2 ^ 32) }*/
+/*    ensures {
+        (v w : ℕ)
+        → get_elem? ram.old x ≡ some v
+        → get_elem? ram.old y ≡ some w
+        → (r.new ≡ specs.block_stir.counted r.old (specs.block_stir.counted_to v w more) w
+              (r.old.t + (more + 1) * 19))
+          × (ram.new ≡ set ram.old x ((specs.block_stir.counted_to v w more + w) % 256))
+    }*/
+{
+    let by = ram[y as usize] as u32;
+    let grown = (ram[x as usize] as u32).wrapping_add(more.wrapping_mul(by + 1));
+    let v = grown.wrapping_add(1) % 0x100;
+    implied(r, decode::OP_CLC);
+    load(r, decode::OP_LDA, v);
+    load(r, decode::OP_ADC, by);
+    ram[x as usize] = r.a as u8;
+    r.data = v;
+    r.addr_lo = r.pc % 0x100;
+    r.code = 0x4C;
+    r.last = r.pc + 11;
+    r.t += (more + 1) * 19;
+    r.changed = true;
+}
+
+/// Whether the branch `code` is gone after a load of `value`.
+fn goes(code: u32, value: u32) -> bool
+/*    ensures { result ≡ true → specs.block_stir.Goes code value }*/
+{
+    if code == 0x10 {
+        return value < 0x80;
+    }
+    if code == 0x30 {
+        return value >= 0x80;
+    }
+    if code == 0xD0 {
+        return value != 0;
+    }
+    code == 0xF0 && value == 0
+}
+
+/// Whether a round of `tick` is at `at`, and its branch stays in its page.
+fn ticks(prg: &[u8], at: usize, pc: u32, x: u32, y: u32, code: u32) -> bool
+/*    requires {
+        (at + 35 < length prg.now) × (pc < 65536) × (x < 256) × (y < 256) × (code < 256)
+    }*/
+/*    ensures { result ≡ true → specs.block_stir.Ticks prg.now at pc x y code }*/
+{
+    if !four(prg, at, 0, 0x00A5_00E6 + x * 0x100 + y * 0x100_0000) {
+        return false;
+    }
+    if !four(prg, at, 2, 0xFA00_00A5 + y * 0x100 + code * 0x1_0000) {
+        return false;
+    }
+    (pc + 6) / 0x100 == pc / 0x100
+}
+
+/// `inc x; lda y; b.. back` in 11 cycles: the byte at `x` grows by one for as long
+/// as the byte at `y` lets it.
+fn tick(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires inside { at + 35 < length prg.now }*/
+/*    ensures {
+        specs.block_stir.StirredAt prg.now at stop r.old ram.old r.new ram.new
+    }*/
+{
+    let x = prg[at + 1] as u32;
+    let y = prg[at + 3] as u32;
+    let code = prg[at + 4] as u32;
+    let by = ram[y as usize] as u32;
+    if r.t > stop || x == y || !goes(code, by) || !ticks(prg, at, r.pc, x, y, code) {
+        return;
+    }
+    let rounds = (stop - r.t) / 11;
+    if rounds == 0 {
+        return;
+    }
+    tick_on(r, ram, x, y, by, code, rounds - 1);
+}
+
+/// What `more` rounds of `tick` and one after them leave, if `by` is at `y`.
+fn tick_on(r: &mut Regs, ram: &mut [u8; 2048], x: u32, y: u32, by: u32, code: u32, more: u32)
+/*    requires fine { specs.block_stage.Fine r.old }*/
+/*    requires small { (x < 256) × (by < 256) × (r.old.t + (more + 1) * 11 < 2 ^ 32) }*/
+/*    ensures {
+        (v : ℕ)
+        → get_elem? ram.old x ≡ some v
+        → (r.new ≡ specs.block_stir.ticked r.old y by code (r.old.t + (more + 1) * 11))
+          × (ram.new ≡ set ram.old x ((v + (more + 1)) % 256))
+    }*/
+{
+    ram[x as usize] = (ram[x as usize] as u32 + (more + 1) % 0x100) as u8;
+    let last = r.pc + 6;
+    let t = r.t + (more + 1) * 11;
+    load(r, decode::OP_LDA, by);
+    r.data = 0xFA;
+    r.addr_lo = y;
+    r.addr_hi = r.pc / 0x100;
+    r.code = code;
+    r.last = last;
+    r.t = t;
+    r.changed = true;
+}
+
+/// Whether a round of `spin` is at `at`, and its branch stays in its page.
+fn spins(prg: &[u8], at: usize, pc: u32, x: u32, y: u32, code: u32) -> bool
+/*    requires {
+        (at + 35 < length prg.now) × (pc < 65536) × (x < 256) × (y < 256) × (code < 256)
+    }*/
+/*    ensures { result ≡ true → specs.block_stir.Spins prg.now at pc x y code }*/
+{
+    if !four(prg, at, 0, 0x00A5_00E6 + x * 0x100 + x * 0x100_0000) {
+        return false;
+    }
+    if !four(prg, at, 4, 0x0026_80C9 + x * 0x100_0000) {
+        return false;
+    }
+    if !four(prg, at, 8, 0xF400_00A5 + y * 0x100 + code * 0x1_0000) {
+        return false;
+    }
+    (pc + 12) / 0x100 == pc / 0x100
+}
+
+/// `inc x; lda x; cmp #$80; rol x; lda y; b.. back` in 21 cycles: the byte at `x`
+/// grows by one and turns one bit to the left.
+fn spin(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires inside { at + 35 < length prg.now }*/
+/*    ensures {
+        specs.block_stir.StirredAt prg.now at stop r.old ram.old r.new ram.new
+    }*/
+{
+    let x = prg[at + 1] as u32;
+    let y = prg[at + 9] as u32;
+    let code = prg[at + 10] as u32;
+    let by = ram[y as usize] as u32;
+    if stop < 21 || x == y || !goes(code, by) || !spins(prg, at, r.pc, x, y, code) {
+        return;
+    }
+    let mut v = ram[x as usize] as u32;
+    let mut carry = 0;
+    let mut t = r.t;
+    while t <= stop - 21 {
+        let grown = (v + 1) % 0x100;
+        carry = grown / 0x80;
+        v = grown % 0x80 * 2 + carry;
+        t += 21;
+    }
+    if t == r.t {
+        return;
+    }
+    spin_on(r, ram, x, y, by, code, v, carry, t);
+}
+
+/// What rounds of `spin` leave: `v` at `x`, and `carry` turned round.
+fn spin_on(r: &mut Regs, ram: &mut [u8; 2048], x: u32, y: u32, by: u32, code: u32, v: u32, carry: u32, t: u32)
+/*    requires fine { specs.block_stage.Fine r.old }*/
+/*    requires small { (x < 256) × (by < 256) × (v < 256) × (carry < 2) }*/
+/*    ensures {
+        (r.new ≡ specs.block_stir.spun r.old y by code carry t) × (ram.new ≡ set ram.old x v)
+    }*/
+{
+    ram[x as usize] = v as u8;
+    let last = r.pc + 12;
+    r.a = shift(r, by, carry);
+    r.data = 0xF4;
+    r.addr_lo = y;
+    r.addr_hi = r.pc / 0x100;
+    r.code = code;
+    r.last = last;
+    r.t = t;
+    r.changed = true;
+}
+
+/// Whether `jsr to; jmp pc` is at `at`.
+fn jumps(prg: &[u8], at: usize, pc: u32, to: u32) -> bool
+/*    requires { (at + 35 < length prg.now) × (pc < 65536) × (to < 65536) }*/
+/*    ensures { result ≡ true → specs.block_stir.Jumps prg.now at pc to }*/
+{
+    if !four(prg, at, 0, 0x4C00_0020 + to * 0x100) {
+        return false;
+    }
+    four(prg, at, 2, 0x4C00 + to / 0x100 + pc * 0x1_0000)
+}
+
+/// Whether the routine of `called` is at `at`.
+fn fives(prg: &[u8], at: usize, x: u32, k: u32) -> bool
+/*    requires { (at + 35 < length prg.now) × (x < 256) × (k < 256) }*/
+/*    ensures { result ≡ true → specs.block_stir.Fives prg.now at x k }*/
+{
+    if !four(prg, at, 0, 0x0A0A_00A5 + x * 0x100) {
+        return false;
+    }
+    if !four(prg, at, 4, 0x1800_6518 + x * 0x1_0000) {
+        return false;
+    }
+    if !four(prg, at, 8, 0x0085_0069 + k * 0x100 + x * 0x100_0000) {
+        return false;
+    }
+    four(prg, at, 9, 0x6000_8500 + k + x * 0x1_0000)
+}
+
+/// `jsr s; jmp back` with `s: lda x; asl; asl; clc; adc x; clc; adc #k; sta x; rts`
+/// in 34 cycles: the byte at `x` becomes five times itself and `k`.
+fn called(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], map: &Map, at: usize, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires calm { specs.block.calm map.now.irq r.old.p ≡ true }*/
+/*    requires lies {
+        specs.block_stir.Lies (specs.block.env prg.now map.now) r.old.pc at
+    }*/
+/*    ensures {
+        specs.block_stir.Stirred (specs.block.env prg.now map.now) stop r.old ram.old r.new ram.new
+    }*/
+{
+    let to = prg[at + 1] as u32 + prg[at + 2] as u32 * 0x100;
+    if stop < 34 || !jumps(prg, at, r.pc, to) {
+        return;
+    }
+    let s = place(prg, map, to);
+    if s >= prg.len() {
+        return;
+    }
+    let x = prg[s + 1] as u32;
+    let k = prg[s + 9] as u32;
+    if !fives(prg, s, x, k) {
+        return;
+    }
+    let mut v = ram[x as usize] as u32;
+    let mut five = 0;
+    let mut t = r.t;
+    while t <= stop - 34 {
+        five = v * 5 % 0x100;
+        v = (five + k) % 0x100;
+        t += 34;
+    }
+    if t == r.t {
+        return;
+    }
+    called_on(r, ram, x, k, five, v, t);
+}
+
+/// What rounds of `called` leave: `v` at `x`, the sum of `five` and `k`.
+fn called_on(r: &mut Regs, ram: &mut [u8; 2048], x: u32, k: u32, five: u32, v: u32, t: u32)
+/*    requires fine { specs.block_stage.Fine r.old }*/
+/*    requires small {
+        (x < 256) × (k < 256) × (five < 256) × (v ≡ (five + k) % 256) × (r.old.pc + 5 < 65536)
+    }*/
+/*    ensures {
+        (r.new ≡ specs.block_stir.fived r.old five k t)
+        × (ram.new ≡ specs.block_stir.fived_ram ram.old r.old.pc r.old.s x v)
+    }*/
+{
+    let last = r.pc + 5;
+    let back = r.pc + 2;
+    ram[(0x100 + r.s) as usize] = (back / 0x100) as u8;
+    ram[(0x100 + (r.s + 0xFF) % 0x100) as usize] = back as u8;
+    ram[x as usize] = v as u8;
+    implied(r, decode::OP_CLC);
+    r.a = five;
+    load(r, decode::OP_ADC, k);
+    r.addr_lo = r.pc % 0x100;
+    r.code = 0x4C;
+    r.last = last;
+    r.t = t;
+    r.changed = true;
+}
+
+/// Whether a round of `roll` is at `at`.
+fn rolls(prg: &[u8], at: usize, pc: u32, a: u32, b: u32, mid: u32) -> bool
+/*    requires {
+        (at + 35 < length prg.now) × (pc < 65536) × (a < 256) × (b < 256) × (mid < 65536)
+    }*/
+/*    ensures { result ≡ true → specs.block_stir.Rolls prg.now at pc a b mid }*/
+{
+    if !four(prg, at, 0, 0x0005_00A5 + a * 0x100 + b * 0x100_0000) {
+        return false;
+    }
+    if !four(prg, at, 2, 0x04D0_0005 + b * 0x100) {
+        return false;
+    }
+    if !four(prg, at, 10, 0x0229_00A5 + a * 0x100) {
+        return false;
+    }
+    if !four(prg, at, 14, 0xA500_008D + mid * 0x100) {
+        return false;
+    }
+    if !four(prg, at, 18, 0x4D02_2900 + b) {
+        return false;
+    }
+    if !four(prg, at, 22, 0xF018_0000 + mid) {
+        return false;
+    }
+    if !four(prg, at, 26, 0x0066_3801 + a * 0x100_0000) {
+        return false;
+    }
+    if !four(prg, at, 27, 0x6600_6638 + a * 0x1_0000) {
+        return false;
+    }
+    four(prg, at, 31, 0x4C00 + b + pc * 0x1_0000)
+}
+
+/// Whether the bytes that a round of `roll` changes are three, all in work RAM,
+/// and its branches stay in their pages.
+fn apart(pc: u32, a: u32, b: u32, mid: u32) -> bool
+/*    requires { (pc < 65536) × (a < 256) × (b < 256) }*/
+/*    ensures { result ≡ true → specs.block_stir.Apart pc a b mid }*/
+{
+    if a == b || mid == a || mid == b || mid >= 0x800 {
+        return false;
+    }
+    if (pc + 10) / 0x100 != (pc + 6) / 0x100 {
+        return false;
+    }
+    (pc + 28) / 0x100 == (pc + 27) / 0x100
+}
+
+/// A register of sixteen bits in `a` and `b` that shifts right, and takes in the
+/// sum of bit 1 of both: 45 cycles, and one more if that is 1. It takes another
+/// way when it is found empty, which isn't gone here.
+fn roll(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32)
+/*    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }*/
+/*    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }*/
+/*    requires inside { at + 35 < length prg.now }*/
+/*    ensures {
+        specs.block_stir.StirredAt prg.now at stop r.old ram.old r.new ram.new
+    }*/
+{
+    let a = prg[at + 1] as u32;
+    let b = prg[at + 3] as u32;
+    let mid = prg[at + 15] as u32 + prg[at + 16] as u32 * 0x100;
+    if stop < 46 || !apart(r.pc, a, b, mid) || !rolls(prg, at, r.pc, a, b, mid) {
+        return;
+    }
+    let mut x = ram[a as usize] as u32;
+    let mut y = ram[b as usize] as u32;
+    let mut kept = 0;
+    let mut carry = 0;
+    let mut t = r.t;
+    while (x | y) != 0 && t <= stop - 46 {
+        let bit = (x / 2 + y / 2) % 2;
+        kept = x & 2;
+        carry = y % 2;
+        y = y / 2 + x % 2 * 0x80;
+        x = x / 2 + bit * 0x80;
+        t += 45 + bit;
+    }
+    if t == r.t {
+        return;
+    }
+    roll_on(r, ram, a, b, mid, x, y, kept, carry, t);
+}
+
+/// What rounds of `roll` leave: `x` and `y` in the register, `kept` at `mid`, and
+/// `carry` shifted out.
+fn roll_on(r: &mut Regs, ram: &mut [u8; 2048], a: u32, b: u32, mid: u32, x: u32, y: u32, kept: u32, carry: u32, t: u32)
+/*    requires fine { specs.block_stage.Fine r.old }*/
+/*    requires small {
+        (a < 256) × (b < 256) × (mid < 2048) × (x < 256) × (y < 256) × (kept < 256) × (carry < 2)
+    }*/
+/*    ensures {
+        (r.new ≡ specs.block_stir.rolled r.old mid x y carry t)
+        × (ram.new ≡ specs.block_stir.rolled_ram ram.old a b mid x y kept)
+    }*/
+{
+    ram[mid as usize] = kept as u8;
+    ram[a as usize] = x as u8;
+    ram[b as usize] = y as u8;
+    r.data = shift(r, y, carry);
+    r.a = x / 0x80 * 2;
+    r.addr_lo = r.pc % 0x100;
+    r.addr_hi = if x < 0x80 { (r.pc + 28) / 0x100 } else { mid / 0x100 };
+    r.code = 0x4C;
+    r.last = r.pc + 34;
+    r.t = t;
+    r.changed = true;
+}

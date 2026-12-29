@@ -1,0 +1,845 @@
+//! Sprite evaluation (using primary OAMADDR and secondary OAM address
+//! directly, including misaligned OAM and the overflow bug), secondary OAM,
+//! tile fetches (8x8 and 8x16), and sprite output shifters.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+//! - https://www.nesdev.org/wiki/PPU_OAM
+//! - https://www.nesdev.org/wiki/PPU_rendering
+//#![dialect(Rust)]
+
+use cart::Cart;
+
+use super::background;
+use super::timing::region_timing;
+use super::Ppu;
+
+/// Holds secondary OAM, evaluation counters, and the 8 active sprite shifters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpriteState {
+    pub secondary_oam: [u8; 32],
+    /// 5-bit secondary OAM address (0..=31).
+    pub oam2_addr: u8,
+    /// Freeze flag set whenever `oam2_addr` wraps 31 -> 0; cleared with it after
+    /// the clear, evaluation and the line, when rendering is enabled.
+    pub oam2_overflow: bool,
+    /// Copy sub-step within a matched sprite (0 = checking Y, 1..=3 = T/A/X).
+    pub eval_copy_step: u8,
+    /// Set for the rest of the line when OAMADDR has gone past sprite 63 or a sprite has been
+    /// found with secondary OAM full: no sprite is looked for any more.
+    pub eval_end: bool,
+    pub sprite0_in_next: bool,
+    pub oam_read_latch: u8,
+    /// OAMADDR as it stood at the end of the last evaluation step, before it moved on: evaluation
+    /// ends with the next dot if this was in sprite 63 (`ends_eval`). A write to `$2001` that lands
+    /// on a step still counts its low two bits up from here (`eval_last`).
+    pub eval_from: u8,
+    /// Whether the last evaluation step copied a byte of a sprite.
+    pub eval_copies: bool,
+    /// What a write to `$2003` still does to OAMADDR in the next dot (`registers::holds_addr`):
+    /// 0 nothing; 1 it stays as written; 2 the write is lost, and the address that evaluation goes on
+    /// with is in `eval_from`, but for its low two bits, which are cleared unless a byte is copied.
+    pub addr_held: u8,
+    /// Whether rows of OAM are copied when the CPU changes the row in the middle of an access: with a
+    /// write to `$2003` (`registers::spoil_rows`), or to `$2001` when that switches rendering
+    /// (`row_turns`). The 2C02G does so, and the row and its bytes depend on the clocks' phase. The
+    /// 2C03, 2C04, 2C05 and 2C07 do not, and of the other revisions of the 2C02 it is not known.
+    /// Consoles differ: AccuracyCoin's "Address $2004 behavior" switches rendering off in dots where
+    /// the netlist copies a row in two positions of the clocks, and passes on its author's console.
+    /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    /// https://www.nesdev.org/wiki/Errata#Video
+    pub addr_copies: bool,
+    /// The tile and the attributes of the sprite that is being fetched (`latch_row`,
+    /// `fetch_oam`).
+    pub fetch_tile: u8,
+    pub fetch_attr: u8,
+    /// The line less the Y of the sprite that is being fetched, modulo `2^16`: the sprite is on
+    /// the line when this is below its height.
+    pub fetch_row: u16,
+    /// Active sprite slots for the current scanline.
+    pub pat_lo: [u8; 8],
+    pub pat_hi: [u8; 8],
+    pub attr: [u8; 8],
+    pub x: [u8; 8],
+    pub is_zero: [bool; 8],
+    /// True when a sprite shifter is actively drawing/shifting (vs counting down `x`).
+    pub active: [bool; 8],
+    /// Set on dot 339 with rendering enabled; transitions slots to counting mode
+    /// on dot 340 (or dot 1 of scanline 0 if dot 340 was skipped).
+    pub counting_reset_pending: bool,
+    /// Whether the last write to `$2001` ended while the PPU had a row of OAM open, so that the switch
+    /// of rendering it makes turns the PPU to another row (`registers::Moment::row_turns`).
+    pub row_turns: bool,
+/*    ghost oam2_addr_ok: { oam2_addr < 32 },*/
+/*    ghost eval_copy_step_ok: { eval_copy_step < 4 },*/
+}
+
+impl SpriteState {
+    pub fn new() -> SpriteState
+/*        ensures sem { result ≡ specs.spr_new }*/
+    {
+        SpriteState {
+            secondary_oam: [0xFFu8; 32],
+            oam2_addr: 0,
+            oam2_overflow: false,
+            eval_copy_step: 0,
+            eval_end: false,
+            sprite0_in_next: false,
+            oam_read_latch: 0xFF,
+            eval_from: 0,
+            eval_copies: false,
+            addr_held: 0,
+            addr_copies: false,
+            fetch_tile: 0,
+            fetch_attr: 0,
+            fetch_row: 0,
+            pat_lo: [0u8; 8],
+            pat_hi: [0u8; 8],
+            attr: [0u8; 8],
+            x: [0xFFu8; 8],
+            is_zero: [false; 8],
+            active: [false; 8],
+            counting_reset_pending: false,
+            row_turns: false,
+        }
+    }
+}
+
+/// Increments `oam2_addr` (5-bit) unless `oam2_overflow` freezes it.
+/// Wrapping 31 -> 0 raises `oam2_overflow`.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn inc_oam2_addr(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_inc_oam2_addr ppu.old }*/
+{
+    if ppu.spr.oam2_overflow {
+        return;
+    }
+    let next = (ppu.spr.oam2_addr.wrapping_add(1)) & 0x1F;
+    ppu.spr.oam2_addr = next;
+    if next == 0 {
+        ppu.spr.oam2_overflow = true;
+    }
+}
+
+/// Starts the secondary OAM's address over, and lets it count again, as rendering does after dots
+/// 64, 256 and 340.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn restart_secondary(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_restart_secondary ppu.old }*/
+{
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+}
+
+/// Clears secondary OAM to $FF during dots 1..=64 of visible scanlines.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn clear_step(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_clear_step ppu.old dot }*/
+{
+    if dot & 1 == 1 {
+        ppu.spr.oam_read_latch = 0xFF;
+    } else {
+        let idx = (ppu.spr.oam2_addr & 0x1F) as usize;
+        ppu.spr.secondary_oam[idx] = 0xFF;
+        ppu.spr.oam_read_latch = 0xFF;
+        inc_oam2_addr(ppu);
+    }
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = false;
+    if dot == 64 {
+        restart_secondary(ppu);
+    }
+}
+
+/// The sprite unit in dots 1..=256 of the pre-render line, where nothing is cleared or evaluated:
+/// it shows $FF in the dots of the clear and the secondary OAM's byte in the others. The secondary
+/// address counts through the clear and starts over as on the other lines, and what evaluation knew
+/// is forgotten. Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn pre_render_step(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_pre_render_step ppu.old dot }*/
+{
+    if dot < 64 && dot & 1 == 0 {
+        inc_oam2_addr(ppu);
+    }
+    if dot <= 64 {
+        ppu.spr.eval_copy_step = 0;
+        ppu.spr.eval_end = false;
+    }
+    ppu.spr.oam_read_latch = if dot <= 64 {
+        0xFF
+    } else {
+        ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize]
+    };
+    if dot == 64 || dot == 256 {
+        restart_secondary(ppu);
+    }
+}
+
+/// Evaluates primary OAM into secondary OAM during dots 65..=256 of visible scanlines, using
+/// `ppu.oam_addr` directly to model misaligned OAM. An odd dot reads a byte; the even one after it
+/// judges it as a Y, unless a sprite is being copied, and writes it to secondary OAM. With
+/// secondary OAM full, or all sprites seen, the even dot shows the secondary OAM's byte instead.
+/// Written after the 2C02's netlist (docs/semantics-ppu.md).
+///
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn eval_step(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_eval_step ppu.old dot }*/
+{
+    if dot & 1 == 1 {
+        ppu.spr.oam_read_latch = primary_byte(ppu, ppu.oam_addr);
+        close_eval(ppu, dot > 65);
+        return;
+    }
+    let judged = ppu.spr.oam_read_latch;
+    let at = (ppu.spr.oam2_addr & 0x1F) as usize;
+    if ppu.spr.oam2_overflow || ppu.spr.eval_end {
+        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[at];
+    } else {
+        ppu.spr.secondary_oam[at] = judged;
+    }
+    let hit = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end && in_range(ppu.scanline, judged, ppu.ctrl_out);
+    if dot == 66 {
+        ppu.spr.sprite0_in_next = hit;
+    }
+    let copies = hit || ppu.spr.eval_copy_step != 0;
+    if copies {
+        copy_step(ppu);
+    }
+    ppu.spr.eval_copies = copies;
+    step_addr(ppu, copies);
+    if dot == 256 {
+        close_eval(ppu, true);
+        restart_secondary(ppu);
+    }
+}
+
+/// Whether a step from the address `eval_from` goes past sprite 63: it is in that sprite, and no
+/// byte but its last is being copied (`eval_copies`).
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn ends_eval(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.spr_ends_eval ppu.now }*/
+{
+    let from = ppu.spr.eval_from;
+    let stays = ppu.spr.eval_copies && from & 3 != 3;
+    from & 0xFC == 0xFC && !stays
+}
+
+/// Ends evaluation if its last step (`stepped`: there was one) took OAMADDR past sprite 63. The chip
+/// notes this at the start of the next odd dot, by the OAMADDR that it had until then, which a write
+/// to `$2003` may have changed after the step was made.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn close_eval(ppu: &mut Ppu, stepped: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_close_eval ppu.old stepped }*/
+{
+    if stepped && ends_eval(ppu) {
+        ppu.spr.eval_end = true;
+    }
+    ppu.spr.eval_from = 0;
+}
+
+/// One of the four steps of a sprite's copy into secondary OAM, one every two dots. The secondary
+/// address counts up. When it has wrapped already, this is one sprite too many: the overflow flag
+/// goes up and evaluation ends. A copy that has begun goes on when evaluation or rendering stops,
+/// and then writes nothing.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn copy_step(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_copy_step ppu.old }*/
+{
+    if ppu.spr.oam2_overflow {
+        ppu.sprite_overflow_pending = true;
+        ppu.spr.eval_end = true;
+    }
+    inc_oam2_addr(ppu);
+    ppu.spr.eval_copy_step = (ppu.spr.eval_copy_step + 1) & 3;
+}
+
+/// OAMADDR's step in an even dot of evaluation. It counts up by one while a sprite is copied
+/// (`copies`) and otherwise goes on to the next multiple of four. The chip settles the high six
+/// bits by the byte read from primary OAM, and the low two a little later by the byte shown now.
+/// They are the same byte until secondary OAM is full. From then on it is the Y of the first
+/// sprite found, which is on the line, so the low bits count up as well: the sprite overflow bug.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn step_addr(ppu: &mut Ppu, copies: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_step_addr ppu.old copies }*/
+{
+    let back = ppu.spr.addr_held == 2;
+    let from = if back { ppu.spr.eval_from } else { ppu.oam_addr };
+    ppu.spr.eval_from = ppu.oam_addr;
+    let shown = in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl_out);
+    let counts = ppu.spr.eval_copy_step != 0 || shown && !ppu.spr.eval_end && !ends_eval(ppu);
+    let next = if back { from } else { from.wrapping_add(1) };
+    let low = if counts { next & 3 } else { 0 };
+    let stays = back || copies && from & 3 != 3;
+    let high = if stays { from & 0xFC } else { (from & 0xFC).wrapping_add(4) };
+    ppu.oam_addr = high | low;
+}
+
+/// The address that evaluation goes on with from `from`, the OAMADDR before a write to `$2003` that
+/// is lost. When M2 rose in the second half of the dot (`late`) the chip had worked out its step by
+/// then: the low two bits count up, and the high six move on unless the last step counted up by one.
+/// In the first half it had not, and `from` comes back, counted up by one only for a sprite that is
+/// found with this very byte.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn settled_addr(ppu: &Ppu, from: u8, late: bool) -> u8
+/*    ensures sem { result ≡ specs.spr_settled_addr ppu.now from late }*/
+{
+    let y = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    let looks = ppu.spr.oam2_overflow && !ppu.spr.eval_end && !ppu.spr.eval_copies;
+    let counted = ppu.spr.eval_copy_step != 0 || looks && in_range(ppu.scanline, y, ppu.ctrl_out);
+    let stays = !late || counted && from & 3 != 3;
+    let high = if stays { from & 0xFC } else { (from & 0xFC).wrapping_add(4) };
+    let judges = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end;
+    let found = judges && in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl_out);
+    let next = if late || found { from.wrapping_add(1) } else { from };
+    high | (next & 3)
+}
+
+/// Evaluation in the dot in which a write to `$2001` turns rendering off, the one in progress when
+/// M2 falls. An even dot still judges and copies its byte, but OAMADDR only counts up by one. In an
+/// odd one the last step of OAMADDR stands, and its low two bits count up as well when M2 falls in
+/// the dot's first half (`early`). An OAM DMA that starts from such an OAMADDR loads the sprites
+/// shifted.
+///
+/// Read from a switch-level simulation of the 2C02's netlist in all four positions
+/// (docs/semantics-ppu.md); UNPINNED on the 2C07 and on the Dendy's PPU.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn eval_last(ppu: &mut Ppu, dot: u16, early: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_eval_last ppu.old dot early }*/
+{
+    let from = ppu.oam_addr;
+    let before = ppu.spr.eval_from;
+    eval_step(ppu, dot);
+    if dot & 1 == 0 {
+        close_eval(ppu, true);
+        ppu.oam_addr = from.wrapping_add(1);
+    } else if early && dot > 65 {
+        ppu.oam_addr = (from & 0xFC) | (before.wrapping_add(1) & 3);
+    }
+}
+
+/// The sprite unit in dots 1..=256 of a line of the picture: it clears secondary OAM and then
+/// evaluates the sprites for the next line.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn visible_step(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_visible_step ppu.old dot }*/
+{
+    if dot <= 64 {
+        clear_step(ppu, dot);
+    } else if ppu.mask_delay == 1 && !ppu.mask_next_active {
+        eval_last(ppu, dot, ppu.bg.early);
+    } else {
+        eval_step(ppu, dot);
+    }
+}
+
+/// Whether dot `dot` of the present line reads OAM at OAMADDR while rendering is on. In the lines
+/// outside the picture all do; in a visible line the odd dots of the clear and of evaluation, and
+/// in the pre-render line none. The others use the secondary OAM's address.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn uses_primary(ppu: &Ppu, dot: u16) -> bool
+/*    ensures sem { result ≡ specs.spr_uses_primary ppu.now dot }*/
+{
+    let t = region_timing(ppu.region);
+    if ppu.scanline < t.visible_lines {
+        dot & 1 == 1 && dot < 256
+    } else {
+        ppu.scanline != t.pre_render_line
+    }
+}
+
+/// Whether OAM is at OAMADDR in the last dot that has begun. Before dot 0 of a line that is the end
+/// of the line before.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn shows_primary(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.spr_shows_primary ppu.now }*/
+{
+    if !ppu.rendering_active {
+        true
+    } else if ppu.dot == 0 {
+        ppu.scanline > region_timing(ppu.region).visible_lines
+    } else {
+        uses_primary(ppu, ppu.dot - 1)
+    }
+}
+
+/// What dot 0 of the pre-render line does to OAM while rendering is on, and dot 0 of the line after
+/// the picture (`ends`). OAM goes from OAMADDR (`addr`) to the secondary address in the first and
+/// back in the second, both with a row open, so the row it goes to takes a copy of the open one. In
+/// the pre-render line that is the known copy of the row at OAMADDR over the first. After the
+/// picture it spoils the row at OAMADDR, unless that is the first as well, as the sprite fetches
+/// leave it. The 2C02C, E, G and H do so (`Ppu::oam_prerender_copy`). Read from the 2C02's netlist in
+/// all four positions of the clocks (docs/semantics-ppu.md); after the picture UNPINNED on consoles.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+/// https://www.nesdev.org/wiki/Errata#Video
+pub fn turn_rows(ppu: &mut Ppu, addr: u8, ends: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_turn_rows ppu.old addr ends }*/
+{
+    if ppu.oam_prerender_copy {
+        let ptr = ppu.spr.oam2_addr;
+        if ends {
+            copy_row(ppu, ptr, addr >> 3);
+        } else {
+            copy_row(ppu, addr >> 3, ptr);
+        }
+    }
+}
+
+/// Whether dot `dot` of the present line is one of evaluation's.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn evaluates(ppu: &Ppu, dot: u16) -> bool
+/*    ensures sem { result ≡ specs.spr_evaluates ppu.now dot }*/
+{
+    ppu.rendering_active && ppu.scanline < region_timing(ppu.region).visible_lines && dot > 64 && dot <= 256
+}
+
+/// The OAMADDR of the dot in which M2 rises for a write to `$2003`, the last one before the write
+/// (`nes::access_at`). In an even dot of evaluation OAMADDR has been stepped already: the chip loads
+/// the step at the start of the next odd dot, and here it is made in the even dot before.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn addr_at_rise(ppu: &Ppu) -> u8
+/*    ensures sem { result ≡ specs.spr_addr_at_rise ppu.now }*/
+{
+    let steps = ppu.rendering_active && ppu.scanline < region_timing(ppu.region).visible_lines;
+    if steps && ppu.dot & 1 == 1 && ppu.dot > 66 && ppu.dot < 258 { ppu.spr.eval_from } else { ppu.oam_addr }
+}
+
+/// The byte of primary OAM at `addr`; the attribute byte has no bits 2-4.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+pub fn primary_byte(ppu: &Ppu, addr: u8) -> u8
+/*    ensures sem { result ≡ specs.spr_primary_byte ppu.now addr }*/
+{
+    let b = ppu.oam[addr as usize];
+    if (addr & 3) == 2 { b & 0xE3 } else { b }
+}
+
+/// The sprite unit when rendering goes on or off, or is off, in dot `dot` of a line that would be
+/// rendered. `addr` and `ptr` are OAMADDR and the secondary OAM's address before the dot.
+///
+/// OAM is read at OAMADDR while rendering is off and mostly at the secondary address while it is
+/// on, so a write to `$2001` changes the row. When that happens in the second half of a dot, with
+/// a row open, the bit lines write the old row over the new one.
+/// https://www.nesdev.org/wiki/Errata#Video
+/// Read from the 2C02's netlist in all four positions of the clocks (docs/semantics-ppu.md).
+pub fn switch_step(ppu: &mut Ppu, dot: u16, addr: u8, ptr: u8)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_switch_step ppu.old dot addr ptr }*/
+{
+    let switching = ppu.mask_delay == 1 && ppu.mask_next_active != ppu.rendering_active;
+    if switching && ppu.rendering_active {
+        if ppu.spr.row_turns && !uses_primary(ppu, dot) {
+            let to = if dot > 256 { ppu.oam_addr } else { addr };
+            copy_row(ppu, ptr, to >> 3);
+        }
+    } else if switching {
+        if ppu.spr.row_turns {
+            copy_row(ppu, ppu.oam_addr >> 3, ppu.spr.oam2_addr);
+        }
+        first_dot(ppu, dot);
+    } else if !ppu.rendering_active && ppu.spr.eval_copy_step != 0 && dot & 1 == 0 {
+        copy_step(ppu);
+    }
+}
+
+fn sprite_height(ctrl: u8) -> i32
+/*    ensures { (result ≡ pos 8) ⊎ (result ≡ pos 16) }*/
+/*    ensures sem { result ≡ specs.sprite_height ctrl }*/
+{
+    if ctrl & 0x20 != 0 { 16 } else { 8 }
+}
+
+pub(crate) fn in_range(scanline: u16, y: u8, ctrl: u8) -> bool
+/*    ensures sem { result ≡ specs.spr_in_range scanline y ctrl }*/
+{
+    let diff = (scanline as i32) - (y as i32);
+    diff >= 0 && diff < sprite_height(ctrl)
+}
+
+/// Takes the row and the tile of a sprite from the bytes that secondary OAM shows in two dots
+/// after one another: `y` in the first and `oam_read_latch` in the second. One signal does this
+/// every eight dots of a line that is rendered, in the background's fetches as well, so that a
+/// sprite whose fetch begins while rendering is off uses what the last one left. On the pre-render
+/// line the row counts from line 5, the low eight bits of 261. While evaluation is still copying a
+/// sprite (`copying`) no other is found to be on the line: when that goes on past dot 257, the first
+/// sprite of the next line stays clear. Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn latch_row(ppu: &mut Ppu, y: u8, copying: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_latch_row ppu.old y copying }*/
+{
+    let row = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
+    ppu.spr.fetch_row = if copying { row | 0x8000 } else { row };
+    ppu.spr.fetch_tile = ppu.spr.oam_read_latch;
+}
+
+/// The secondary OAM's part of dot `dot` of the sprite fetches (257..=320): shows the byte at
+/// `oam2_addr`, takes the attributes and X from it in the third and fourth dot of eight, and
+/// advances the address in the eighth dot and the first three, unless it is frozen. A copy that
+/// evaluation left unfinished goes on advancing it too, up to the next multiple of four.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn fetch_oam(ppu: &mut Ppu, dot: u16)
+/*    requires { 256 ≤ dot × dot ≤ 320 }*/
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_fetch_oam ppu.old dot }*/
+{
+    let slot = (((dot - 1) >> 3) & 7) as usize;
+    let step = (dot - 1) & 7;
+    let byte = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    ppu.spr.oam_read_latch = byte;
+    if ppu.spr.eval_copy_step != 0 && dot & 1 == 0 {
+        copy_step(ppu);
+    } else if step < 3 || step == 7 {
+        inc_oam2_addr(ppu);
+    }
+    if step == 2 {
+        ppu.spr.fetch_attr = byte & 0xE3;
+        ppu.spr.attr[slot] = byte & 0xE3;
+    } else if step == 3 {
+        ppu.spr.x[slot] = byte;
+    }
+}
+
+/// OAM shows the byte of the secondary one at its address.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn show_secondary(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_show_secondary ppu.old }*/
+{
+    ppu.spr.oam_read_latch = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+}
+
+/// The dot in which a write to `$2001` switches rendering on, the one in progress when M2 falls.
+/// The chip shows secondary OAM in it at once, and in the sprite fetches counts its address;
+/// clearing, evaluation and the background's fetches begin with the next dot. Read from the
+/// 2C02's netlist in all four positions of the clocks (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/Errata#Video
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn first_dot(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_first_dot ppu.old dot }*/
+{
+    if dot >= 256 && dot < 320 {
+        fetch_oam(ppu, dot);
+    } else {
+        show_secondary(ppu);
+    }
+}
+
+/// Dot `dot` of the sprite fetches for the next line, 257..=320: eight dots a sprite, two fetches
+/// from the nametable that nothing uses and two from its pattern.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+/*    requires { 257 ≤ dot × dot ≤ 320 }*/
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.spr_fetch_step ppu.old dot cart.old }*/
+{
+    fetch_oam(ppu, dot);
+    if dot == 257 {
+        // Whether the first slot holds sprite 0 is settled here, before its pattern is fetched.
+        ppu.spr.is_zero[0] = ppu.spr.sprite0_in_next;
+    }
+    let step = (dot - 1) & 7;
+    if step == 0 {
+        let r7_257 = dot == 257 && background::access_lands(ppu);
+        background::names_ale(ppu, cart);
+        if r7_257 {
+            // Simultaneous $2007 horizontal increment (just applied in names_ale)
+            // and dot-257 copy_horizontal: store (v & t) & $041F in `t` so the
+            // following `copy_horizontal` places it in both `t` and `v`.
+            // https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+            // https://www.nesdev.org/wiki/Errata#Video
+            let h = ppu.v & ppu.t & 0x041F;
+            ppu.t = (ppu.t & 0x7BE0) | h;
+        }
+    } else if step == 2 {
+        background::names_ale(ppu, cart);
+    } else if step == 1 {
+        // The latch of the tile's number takes this byte too, though no tile is drawn with it.
+        ppu.bg.latch_nt = background::names_read(ppu, cart);
+    } else if step == 3 {
+        let _ = background::names_read(ppu, cart);
+    } else {
+        fetch_pattern(ppu, dot, cart);
+    }
+}
+
+/// The last four of the eight dots that fetch a sprite: the two bytes of its pattern, each an
+/// address and then a read. The slot stays clear when the sprite is not on the line.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn fetch_pattern(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+/*    requires { 257 ≤ dot × dot ≤ 320 }*/
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.spr_fetch_pattern ppu.old dot cart.old }*/
+{
+    let slot = (((dot - 1) >> 3) & 7) as usize;
+    let step = (dot - 1) & 7;
+    let low = pattern_addr(ppu);
+    let addr = if step < 6 { low } else { low + 8 };
+    if step & 1 == 0 {
+        background::bus_ale(ppu, addr, cart);
+        return;
+    }
+    let read = background::bus_read(ppu, addr, cart);
+    let bits = if (ppu.spr.fetch_row as i32) >= sprite_height(ppu.ctrl_out) {
+        0
+    } else if ppu.spr.fetch_attr & 0x40 != 0 {
+        reverse_bits(read)
+    } else {
+        read
+    };
+    if step == 5 {
+        ppu.spr.pat_lo[slot] = bits;
+    } else {
+        ppu.spr.pat_hi[slot] = bits;
+    }
+}
+
+/// The address of the low byte of the row that the sprite unit fetches.
+pub fn pattern_addr(ppu: &Ppu) -> u16
+/*    ensures small { result < 8192 }*/
+/*    ensures sem { result ≡ specs.spr_pattern_addr ppu.now }*/
+{
+    sprite_pattern_addr(ppu.ctrl_out, ppu.spr.fetch_row, ppu.spr.fetch_tile, ppu.spr.fetch_attr)
+}
+
+/// The address of a sprite's row in the pattern tables. The row is the low bits of the line less Y,
+/// whether the sprite is on the line or not, so the slots that stay empty fetch from rows that move
+/// with the line. Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub(crate) fn sprite_pattern_addr(ctrl: u8, row: u16, tile: u8, attr: u8) -> u16
+/*    ensures small { result < 8192 }*/
+/*    ensures sem { result ≡ specs.sprite_pattern_addr ctrl row tile attr }*/
+{
+    let tall = ctrl & 0x20 != 0;
+    let fine = if attr & 0x80 != 0 { row ^ 0xF } else { row };
+    if tall {
+        let half = (fine & 8) >> 3;
+        (((tile & 1) as u16) << 12) | (((tile & 0xFE) as u16) << 4) | (half << 4) | (fine & 7)
+    } else {
+        let table: u16 = if ctrl & 0x08 != 0 { 0x1000 } else { 0x0000 };
+        table | ((tile as u16) << 4) | (fine & 7)
+    }
+}
+
+fn reverse_bits(mut b: u8) -> u8
+/*    ensures sem { result ≡ specs.reverse_bits b }*/
+{
+    let mut out = 0u8;
+    let mut i = 0usize;
+    while i < 8 {
+        out = (out << 1) | (b & 1);
+        b >>= 1;
+        i += 1;
+    }
+    out
+}
+
+/// Applies the dot-339 `0/HPOS` reset: puts sprite slots with `x > 0` into
+/// counting mode and leaves slots with `x == 0` active. The secondary OAM's address starts over
+/// with the line too, which shows when rendering went on in the middle of the sprite fetches.
+/// https://www.nesdev.org/wiki/PPU_rendering
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn apply_counting_reset(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_apply_counting_reset ppu.old }*/
+{
+    let mut i = 0;
+    while i < 8 {
+        ppu.spr.active[i] = ppu.spr.x[i] == 0;
+        i += 1;
+    }
+    restart_secondary(ppu);
+    ppu.spr.counting_reset_pending = false;
+}
+
+/// The opaque pixel of the first of the eight sprites that shows one in this dot: the pattern in bits
+/// 0 and 1, the palette in bits 2 and 3, whether it is behind the background in bit 4 and whether it
+/// is sprite 0's in bit 5. It is 0 if no sprite shows one.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+pub fn front_pixel(ppu: &Ppu) -> u8
+/*    ensures sem { result ≡ specs.spr_front_pixel ppu.now }*/
+{
+    let mut i = 0;
+    while i < 8 {
+        if ppu.spr.active[i] {
+            let color = (((ppu.spr.pat_hi[i] >> 7) & 1) << 1) | ((ppu.spr.pat_lo[i] >> 7) & 1);
+            if color != 0 {
+                let attr = ppu.spr.attr[i];
+                let zero = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
+                return zero | ((attr & 0x20) >> 1) | ((attr & 0x03) << 2) | color;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Steps sprite X counters (always, even during forced blanking) and shifts
+/// active sprite pattern registers (only when rendering is enabled).
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn shift_all(ppu: &mut Ppu, rendering: bool)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_shift_all ppu.old rendering }*/
+{
+    let mut i = 0;
+    while i < 8 {
+        if !ppu.spr.active[i] {
+            if ppu.spr.x[i] > 0 {
+                ppu.spr.x[i] -= 1;
+            }
+            if ppu.spr.x[i] == 0 {
+                ppu.spr.active[i] = true;
+            }
+        } else if rendering {
+            ppu.spr.pat_lo[i] <<= 1;
+            ppu.spr.pat_hi[i] <<= 1;
+        }
+        i += 1;
+    }
+}
+
+/// Copies row `from` of OAM over row `to`: eight bytes of primary OAM and one of secondary OAM. It
+/// happens when the address changes while a row is open: "this corruption typically copies the
+/// entire old row to the new row, but may instead cause analog corruption of the new row". The
+/// analog kind is not modelled.
+/// https://www.nesdev.org/wiki/Errata#Video
+pub fn copy_row(ppu: &mut Ppu, from: u8, to: u8)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.spr_copy_row ppu.old from to }*/
+{
+    let src = (from & 0x1F) as usize;
+    let dst = (to & 0x1F) as usize;
+    let mut i = 0;
+    while i < 8 {
+        ppu.oam[dst * 8 + i] = ppu.oam[src * 8 + i];
+        i += 1;
+    }
+    ppu.spr.secondary_oam[dst] = ppu.spr.secondary_oam[src];
+}

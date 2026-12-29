@@ -1,0 +1,69 @@
+//! UxROM (iNES mapper 2): 16 KiB switchable PRG bank at $8000-$BFFF,
+//! last 16 KiB bank fixed at $C000-$FFFF.
+//!
+//! - https://www.nesdev.org/wiki/UxROM
+//! - https://www.nesdev.org/wiki/NES_2.0_submappers
+//#![dialect(Rust)]
+
+use super::{bank_offset, last_bank, read_prg_ram, write_prg_ram};
+
+const BANK_SIZE: usize = 16384;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Uxrom {
+    pub bank: u8,
+    /// When true, writes to $8000-$FFFF are bitwise-ANDed with the PRG byte at
+    /// that address (74HC161 + ROM bus conflict).
+    pub bus_conflicts: bool,
+}
+
+impl Uxrom {
+    /// Submapper 0 defaults to AND-type bus conflicts (original UNROM/UOROM);
+    /// submapper 1 disables bus conflicts; submapper 2 enables them explicitly.
+    /// UNPINNED: submapper 0 default not yet verified against test ROMs.
+    pub fn new(submapper: u8) -> Uxrom
+/*        ensures sem { result ≡ specs.uxrom_new submapper }*/
+    {
+        let bus_conflicts = submapper != 1;
+        Uxrom { bank: 0, bus_conflicts }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.uxrom_cpu_read self.now prg.now prg_ram.now addr }*/
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                return None;
+            }
+            let bank = if addr < 0xC000 {
+                self.bank as usize
+            } else {
+                last_bank(prg.len(), BANK_SIZE)
+            };
+            Some(prg[bank_offset(prg.len(), BANK_SIZE, bank, addr)])
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.uxrom_cpu_write_board self.old prg.now prg_ram.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.uxrom_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            let value = if self.bus_conflicts {
+                match self.cpu_read(prg, prg_ram, addr) {
+                    Some(rom_byte) => data & rom_byte,
+                    None => data,
+                }
+            } else {
+                data
+            };
+            self.bank = value;
+        } else if addr >= 0x6000 {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+}

@@ -1,0 +1,488 @@
+#![feature(portable_simd)]
+//! Input movies and exact time arithmetic. No IO: parsers take bytes, writers give bytes.
+//#![dialect(Rust)]
+//#![targets("x86_64-linux")]
+//#![total]
+
+pub mod base64;
+pub mod fm2;
+pub mod md5;
+pub mod rnm;
+pub mod sha256;
+pub mod time;
+
+/// The buttons of a standard controller, as bits of one byte. This is the
+/// order in which the controller shifts them out.
+pub const A: u8 = 0x01;
+pub const B: u8 = 0x02;
+pub const SELECT: u8 = 0x04;
+pub const START: u8 = 0x08;
+pub const UP: u8 = 0x10;
+pub const DOWN: u8 = 0x20;
+pub const LEFT: u8 = 0x40;
+pub const RIGHT: u8 = 0x80;
+
+/// FM2 command bitmask values. https://fceux.com/web/FM2.html
+pub const CMD_RESET: u8 = 0x01;
+pub const CMD_POWER: u8 = 0x02;
+pub const CMD_FDS_INSERT: u8 = 0x04;
+pub const CMD_FDS_SELECT: u8 = 0x08;
+pub const CMD_VS_COIN: u8 = 0x10;
+
+/// Console region / timing standard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Region {
+    Ntsc,
+    Pal,
+    Dendy,
+}
+
+impl Region {
+//#[total]
+    pub fn as_str(self) -> &'static str
+/*        ensures sem { result.now ≡ specs.encode_region self }*/
+    {
+        match self {
+            Region::Ntsc => "ntsc",
+            Region::Pal => "pal",
+            Region::Dendy => "dendy",
+        }
+    }
+}
+
+/// What RAM holds as power is applied. Mirrors `PowerOn` in `crates/nes/src/lib.rt`
+/// without depending on the `nes` crate. See docs/nondeterminism.md.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamInit {
+    /// Every byte the same.
+    Fill(u8),
+    /// Four bytes of $00 then four of $FF, repeating.
+    Stripes,
+}
+
+/// Preset initial contents of PPU palette RAM (`$3F00-$3F1F`) at power-on.
+/// Mirrors `ppu::palette::PowerOnPalette` without depending on `ppu`.
+/// See docs/nondeterminism.md.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerOnPalette {
+    /// All zero bytes (default).
+    Zero,
+    /// Table measured on blargg's NTSC NES (`blargg_ppu_tests_2005.09.15b`).
+    BlarggNes,
+}
+
+impl PowerOnPalette {
+//#[total]
+    pub fn as_str(self) -> &'static str
+/*        ensures sem { result.now ≡ specs.encode_power_on_palette self }*/
+    {
+        match self {
+            PowerOnPalette::Zero => "zero",
+            PowerOnPalette::BlarggNes => "blargg-nes",
+        }
+    }
+}
+
+/// Default values for unstable opcode magic constants, matching
+/// `nes::PowerOn::default()` in `crates/nes/src/lib.rt`.
+pub const DEFAULT_ANE_MAGIC: u8 = 0xEE;
+pub const DEFAULT_LXA_MAGIC: u8 = 0xFF;
+pub const DEFAULT_UNEXPECTED_DMC_RELOAD: bool = true;
+
+/// Console power-on parameters that real hardware leaves to chance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerOn {
+    pub ram: RamInit,
+    /// The phase between the CPU's and the PPU's clock dividers.
+    pub alignment: u8,
+    /// The constant that unstable opcode ANE ($8B) ORs into A before its ANDs.
+    pub ane_magic: u8,
+    /// The same for LXA ($AB).
+    pub lxa_magic: u8,
+    /// Whether an implicit DMC stop in the same APU cycle as a load DMA
+    /// triggers an unexpected 4-cycle reload DMA (post-mid-1990 RP2A03G/H =
+    /// true; earlier revisions = false).
+    pub unexpected_dmc_reload: bool,
+    /// Preset initial contents of PPU palette RAM (`$3F00-$3F1F`).
+    pub palette: PowerOnPalette,
+    /// Whether the CPU's first cycle is a GET cycle rather than a PUT cycle
+    /// (`nes::PowerOn::get_first`). https://www.nesdev.org/wiki/DMA
+    pub get_first: bool,
+    /// Whole PPU dots by which the PPU leads the CPU at power-on
+    /// (`nes::PowerOn::dot_offset`).
+    /// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+    pub dot_offset: u8,
+}
+
+impl PowerOn {
+//#[total]
+    pub fn default() -> PowerOn
+/*        ensures sem { result ≡ specs.default_power_on }*/
+    {
+        PowerOn {
+            ram: RamInit::Fill(0),
+            alignment: 0,
+            ane_magic: DEFAULT_ANE_MAGIC,
+            lxa_magic: DEFAULT_LXA_MAGIC,
+            unexpected_dmc_reload: DEFAULT_UNEXPECTED_DMC_RELOAD,
+            palette: PowerOnPalette::Zero,
+            get_first: false,
+            dot_offset: 0,
+        }
+    }
+}
+
+/// Device plugged into controller port 0 or port 1.
+/// Numeric values match FCEUX `enum ESI`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PortDevice {
+    None,
+    Gamepad,
+    Zapper,
+    PowerPad,
+    Arkanoid,
+    Other(u32),
+}
+
+impl PortDevice {
+//#[total]
+    pub fn from_fm2_id(id: u32) -> PortDevice
+/*        ensures sem { result ≡ specs.port_from_fm2_id id }*/
+    {
+        match id {
+            0 => PortDevice::None,
+            1 => PortDevice::Gamepad,
+            2 => PortDevice::Zapper,
+            3 => PortDevice::PowerPad,
+            4 => PortDevice::Arkanoid,
+            other => PortDevice::Other(other),
+        }
+    }
+//#[total]
+    pub fn to_fm2_id(self) -> u32
+/*        ensures sem { result ≡ specs.port_to_fm2_id self }*/
+    {
+        match self {
+            PortDevice::None => 0,
+            PortDevice::Gamepad => 1,
+            PortDevice::Zapper => 2,
+            PortDevice::PowerPad => 3,
+            PortDevice::Arkanoid => 4,
+            PortDevice::Other(id) => id,
+        }
+    }
+}
+
+/// Device plugged into the Famicom expansion port (FM2 `port2`).
+/// Numeric values match FCEUX `enum ESIFC`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpansionDevice {
+    None,
+    Other(u32),
+}
+
+impl ExpansionDevice {
+//#[total]
+    pub fn from_fm2_id(id: u32) -> ExpansionDevice
+/*        ensures sem { result ≡ specs.exp_from_fm2_id id }*/
+    {
+        match id {
+            0 => ExpansionDevice::None,
+            other => ExpansionDevice::Other(other),
+        }
+    }
+//#[total]
+    pub fn to_fm2_id(self) -> u32
+/*        ensures sem { result ≡ specs.exp_to_fm2_id self }*/
+    {
+        match self {
+            ExpansionDevice::None => 0,
+            ExpansionDevice::Other(id) => id,
+        }
+    }
+}
+
+/// What the player does during one frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frame {
+    pub pads: [u8; 2],
+    pub reset: bool,
+    pub power: bool,
+    /// Additional command bits outside reset (bit 0) and power (bit 1),
+    /// e.g. FDS disk insert/select and VS coin.
+    pub extra_commands: u8,
+}
+
+impl Frame {
+//#[total]
+    pub fn empty() -> Frame
+/*        ensures sem { result ≡ specs.empty_frame }*/
+    {
+        Frame { pads: [0, 0], reset: false, power: false, extra_commands: 0 }
+    }
+
+    /// Combines `reset`, `power`, and `extra_commands` into the FM2 command bitmask.
+//#[total]
+    pub fn command_bits(self) -> u8
+/*        ensures { (bit_and result 1 ≡ cond self.reset 1 0) × (bit_and result 2 ≡ cond self.power 2 0) }*/
+/*        ensures sem { result ≡ specs.command_bits_spec self }*/
+    {
+        let mut bits = self.extra_commands & !(CMD_RESET | CMD_POWER);
+        if self.reset {
+            bits |= CMD_RESET;
+        }
+        if self.power {
+            bits |= CMD_POWER;
+        }
+        bits
+    }
+}
+
+/// An input change stamped with an exact CPU cycle count from power-on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CycleEvent {
+    pub cycle: u64,
+    pub pads: [u8; 2],
+    pub reset: bool,
+    pub power: bool,
+}
+
+/// On-screen subtitle attached to a frame.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Subtitle {
+    pub frame: u64,
+    pub text: String,
+}
+
+/// Unrecognized FM2 header key preserved for lossless round-tripping.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExtraHeader {
+    pub key: String,
+    pub value: String,
+}
+
+/// Raw port strings for a frame whose ports are not standard gamepads
+/// (e.g. fourscore, zapper, or non-empty expansion port).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawPortFrame {
+    pub frame: usize,
+    pub port0: String,
+    pub port1: String,
+    pub port2: String,
+}
+
+/// Metadata describing how a movie was recorded and what ROM/console it needs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub version: u32,
+    pub emu_version: Option<u32>,
+    pub guid: Option<String>,
+    pub rom_filename: Option<String>,
+    pub rom_sha256: Option<[u8; 32]>,
+    pub rom_md5: Option<[u8; 16]>,
+    pub region: Region,
+    pub rerecord_count: u64,
+    pub power_on: PowerOn,
+    pub ports: [PortDevice; 2],
+    pub expansion: ExpansionDevice,
+    pub fourscore: bool,
+    pub microphone: bool,
+    pub fds: bool,
+    pub new_ppu: bool,
+    pub comments: Vec<String>,
+    pub subtitles: Vec<Subtitle>,
+    pub savestate: Option<String>,
+    pub extras: Vec<ExtraHeader>,
+}
+
+impl Header {
+//#[total]
+    pub fn default() -> Header
+/*        ensures sem { result ≡ specs.default_header }*/
+    {
+        Header {
+            version: 3,
+            emu_version: None,
+            guid: None,
+            rom_filename: None,
+            rom_sha256: None,
+            rom_md5: None,
+            region: Region::Ntsc,
+            rerecord_count: 0,
+            power_on: PowerOn::default(),
+            ports: [PortDevice::Gamepad, PortDevice::None],
+            expansion: ExpansionDevice::None,
+            fourscore: false,
+            microphone: false,
+            fds: false,
+            new_ppu: false,
+            comments: Vec::new(),
+            subtitles: Vec::new(),
+            savestate: None,
+            extras: Vec::new(),
+        }
+    }
+}
+
+/// A recorded run: header metadata, per-frame inputs, and optional
+/// cycle-stamped mid-frame input events.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Movie {
+    pub header: Header,
+    pub frames: Vec<Frame>,
+    pub events: Vec<CycleEvent>,
+    pub raw_ports: Vec<RawPortFrame>,
+}
+
+impl Movie {
+//#[total]
+    pub fn new() -> Movie
+/*        ensures sem { result ≡ specs.empty_movie }*/
+    {
+        Movie {
+            header: Header::default(),
+            frames: Vec::new(),
+            events: Vec::new(),
+            raw_ports: Vec::new(),
+        }
+    }
+
+    /// Looks up preserved raw port strings for `frame_index`, if any.
+//#[total]
+    pub fn raw_ports_for(&self, frame_index: usize) -> Option<&RawPortFrame>
+/*        ensures sem {
+            elim result [
+              Some r ↦ specs.raw_ports_for_spec self.now.raw_ports frame_index ≡ Some r.now
+            | None ↦ specs.raw_ports_for_spec self.now.raw_ports frame_index ≡ None
+            ]
+        }*/
+    {
+        let mut i = 0;
+        while i < self.raw_ports.len() {
+            if self.raw_ports[i].frame == frame_index {
+                return Some(&self.raw_ports[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Specific parse or format error with optional 1-based line number.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MovieError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl MovieError {
+//#[total]
+    pub fn new(message: &str) -> MovieError {
+        MovieError { line: 0, message: String::from(message) }
+    }
+//#[total]
+    pub fn at(line: usize, message: &str) -> MovieError {
+        MovieError { line, message: String::from(message) }
+    }
+//#[total]
+    pub fn describe(&self) -> String {
+        if self.line > 0 {
+            format!("line {}: {}", self.line, self.message)
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+/// Appends two lowercase hexadecimal ASCII characters for `byte`.
+/// Used instead of `format!("{:02x}", byte)` so verified writers can prove
+/// exact byte output (Rattle's `Arguments::flags`/`width` have no `text` spec).
+//#[total]
+pub(crate) fn push_hex_byte(out: &mut String, byte: u8)
+/*    ensures sem { out.new ≡ out.old ++ specs.encode_hex_byte byte }*/
+{
+    out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+    out.push(HEX_LOWER[(byte & 0x0F) as usize] as char);
+}
+
+/// Byte-wise string equality with a direct semantic postcondition.
+/// Used instead of `&str == &str` because Rattle's `core::str::traits::impl PartialEq for &str`
+/// omits an `ensures` clause.
+//#[total]
+pub(crate) fn str_eq(a: &str, b: &str) -> bool
+/*    ensures sem { result ≡ specs.bytes_eq_b a.now b.now }*/
+{
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Shared decimal integer parser with overflow checking.
+//#[total]
+pub(crate) fn parse_u64(text: &str) -> Option<u64>
+/*    ensures sem { result ≡ specs.decode_u64 text.now }*/
+{
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for byte in text.bytes() {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+    }
+    Some(value)
+}
+
+/// Shared decimal `u32` parser.
+//#[total]
+pub(crate) fn parse_u32(text: &str) -> Option<u32>
+/*    ensures sem { result ≡ specs.decode_u32 text.now }*/
+{
+    let v = parse_u64(text)?;
+    if v <= u32::MAX as u64 { Some(v as u32) } else { None }
+}
+
+/// Splits a UTF-8 string into lines on `\n` or `\r\n` without panicking.
+/// If the input ends with `\n`, does not emit a trailing empty line.
+//#[total]
+pub(crate) fn split_lines(text: &str) -> Vec<&str>
+/*    ensures sem { specs.str_bytes result ≡ specs.split_lines_spec text.now }*/
+{
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.split_once("\n") {
+            Some((line, after)) => {
+                let line = match line.strip_suffix("\r") {
+                    Some(trimmed) => trimmed,
+                    None => line,
+                };
+                lines.push(line);
+                rest = after;
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    lines
+}

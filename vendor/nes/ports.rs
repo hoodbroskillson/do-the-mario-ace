@@ -1,0 +1,107 @@
+//! The two controller ports, with a standard controller in each.
+//! https://www.nesdev.org/wiki/Standard_controller
+//#![dialect(Rust)]
+
+/// The shift register inside each controller, and the strobe line they share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ports {
+    /// Internal $4016.0 register written by the CPU.
+    pub strobe: bool,
+    /// External OUT0 strobe pin driven to the controllers; updated from
+    /// `strobe` on each GET->PUT boundary (`odd_cycle == true`).
+    /// https://www.nesdev.org/wiki/Standard_controller
+    pub out_strobe: bool,
+    /// Bitmask of ports whose /OE line was asserted on the previous bus cycle
+    /// (bit 0 = $4016, bit 1 = $4017). The 4021 shift register advances on the
+    /// rising edge of /OE, i.e. when a contiguous run of reads ends.
+    /// https://www.nesdev.org/wiki/Standard_controller
+    /// https://www.nesdev.org/wiki/DMA
+    pub oe: u8,
+    pub shift: [u8; 2],
+    /// Whether a controller was read since the host last cleared this. A
+    /// frame without a read is a lag frame.
+    pub polled: bool,
+}
+
+impl Ports {
+    pub fn power_on() -> Ports
+/*        ensures { result.oe ≤ 3 }*/
+/*        ensures sem { result ≡ specs.ports_power_on }*/
+    {
+        Ports { strobe: false, out_strobe: false, oe: 0, shift: [0, 0], polled: false }
+    }
+
+    /// The CPU writes $4016: bit 0 is latched internally and propagates to the
+    /// external OUT0 strobe pin on the next GET->PUT transition.
+    pub fn write(&mut self, data: u8, _pads: [u8; 2])
+/*        ensures sem { self.new ≡ specs.ports_write self.old «data» }*/
+    {
+        self.strobe = data & 1 != 0;
+    }
+
+    /// Advances OUT0 at the end of a CPU cycle. `odd_cycle` is true on GET
+    /// cycles (transitioning GET->PUT) and false on PUT cycles.
+    /// https://www.nesdev.org/wiki/Standard_controller
+    pub fn tick(&mut self, odd_cycle: bool, pads: [u8; 2])
+/*        ensures sem { self.new ≡ specs.ports_tick self.old odd_cycle pads }*/
+    {
+        if odd_cycle {
+            if self.out_strobe || self.strobe {
+                self.shift = pads;
+            }
+            self.out_strobe = self.strobe;
+        }
+    }
+
+    /// `tick` for a console that may have hardware between the 2A03 and the pads. The first Famicoms and
+    /// some later ones pass /OE on only while M2 is high (`gated`), so that a read ends with its cycle, and
+    /// the pads see "a clock on every single CPU read cycle rather than just every contiguous set".
+    /// https://www.nesdev.org/wiki/DMA#Register_conflicts
+    /// https://forums.nesdev.org/viewtopic.php?p=275946#p275946
+    pub fn end_cycle(&mut self, gated: bool, odd_cycle: bool, pads: [u8; 2])
+/*        ensures sem { self.new ≡ specs.ports_end self.old gated odd_cycle pads }*/
+    {
+        if gated {
+            self.finish_bus(0, pads);
+        }
+        self.tick(odd_cycle, pads);
+    }
+
+    /// Asserts /OE for `port` ($4016 = 0, $4017 = 1) and returns bit 0.
+    /// Shifting is deferred until `finish_bus` observes /OE going high.
+    pub fn read_port(&mut self, port: usize, pads: [u8; 2]) -> u8
+/*        requires { port < 2 }*/
+/*        ensures { result ≤ 1 }*/
+/*        ensures sem { (self.new, result) ≡ specs.ports_read_port self.old port pads }*/
+    {
+        self.polled = true;
+        if self.out_strobe {
+            self.shift = pads;
+        }
+        self.shift[port] & 1
+    }
+
+    /// Finishes one bus cycle's /OE lines. Any port whose /OE transitions from
+    /// asserted (low) to deasserted (high) clocks its shift register once,
+    /// unless OUT0 strobe is high.
+    /// https://www.nesdev.org/wiki/Standard_controller
+    /// https://www.nesdev.org/wiki/DMA
+    pub fn finish_bus(&mut self, new_oe: u8, pads: [u8; 2])
+/*        requires { new_oe ≤ 3 }*/
+/*        ensures { self.new.oe ≤ 3 }*/
+/*        ensures sem { self.new ≡ specs.ports_finish_bus self.old new_oe pads }*/
+    {
+        let released = self.oe & !new_oe;
+        if self.out_strobe {
+            self.shift = pads;
+        } else {
+            if (released & 1) != 0 {
+                self.shift[0] = (self.shift[0] >> 1) | 0x80;
+            }
+            if (released & 2) != 0 {
+                self.shift[1] = (self.shift[1] >> 1) | 0x80;
+            }
+        }
+        self.oe = new_oe;
+    }
+}

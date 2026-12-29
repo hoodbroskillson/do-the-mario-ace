@@ -1,0 +1,169 @@
+//! APU noise channel ($400C-$400F).
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_Noise
+//#![dialect(Rust)]
+
+use crate::envelope::Envelope;
+use crate::length::LengthCounter;
+
+/// NTSC timer periods in CPU cycles, indexed by bits 3-0 of $400E.
+/// https://www.nesdev.org/wiki/APU_Noise
+const NOISE_PERIOD_NTSC: [u16; 16] = [
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+];
+
+/// PAL timer periods in CPU cycles, indexed by bits 3-0 of $400E.
+/// https://www.nesdev.org/wiki/APU_Noise
+/// UNPINNED: no hardware test ROM in the suite writes `$400E` (confirmed in
+/// `pal_apu_tests/source`); entries 0, 8 and 15 ±1 pass every hardware test.
+/// `tests/test_pin_apu.py::PalTablePinTests::test_noise_period_table_pal_all_16`
+/// checks all 16 entries against the NESdev table (docs/pinning.md).
+const NOISE_PERIOD_PAL: [u16; 16] = [
+    4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778,
+];
+
+/// Noise channel: 15-bit LFSR (modes 0 and 1), timer, envelope, length counter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Noise {
+    pub pal: bool,
+    pub mode: bool,
+    pub period_index: u8,
+    pub timer_counter: u16,
+    /// 15-bit LFSR, loaded with 1 on power-up and unaffected by reset.
+    pub shift: u16,
+    pub envelope: Envelope,
+    pub length: LengthCounter,
+/*    pub ghost period_index_bound: { period_index ≤ 15 },*/
+/*    pub ghost timer_counter_bound: { timer_counter < 65536 },*/
+/*    pub ghost shift_bound: { shift ≤ 32767 },*/
+}
+
+/// CPU cycles left on the timer when reset lets go of the APU on a PUT cycle.
+/// Reset empties the timer's 11-bit LFSR to 0, and from there it is 2,048 APU
+/// cycles from its reload, so the first shift comes with the 4,096th cycle.
+/// Read off the 2A03's transistor netlist (docs/pinning.md); the reloads fall
+/// on GET cycles, as the pulse channels' and the DMC's do.
+/// https://www.nesdev.org/wiki/Visual_2A03
+/// UNPINNED otherwise: no test ROM can see it.
+pub const NOISE_RESET_TIMER: u16 = 4095;
+
+impl Noise {
+    pub fn power_on(pal: bool) -> Noise
+/*        ensures sem { result ≡ specs.noise_power_on pal }*/
+    {
+        Noise {
+            pal,
+            mode: false,
+            period_index: 0,
+            timer_counter: NOISE_RESET_TIMER,
+            // "$0000 (all 0s, first clock shifts in a 1)", from a recording of a console:
+            // https://www.nesdev.org/wiki/CPU_power_up_state
+            // https://forums.nesdev.org/viewtopic.php?p=172797#p172797
+            // (The noise page's 1 gives the same bits from the first clock on.)
+            shift: 0,
+            envelope: Envelope::power_on(),
+            length: LengthCounter::power_on(),
+        }
+    }
+
+    /// The reset line was asserted. Reset starts the timer again and leaves the
+    /// shift register alone.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    pub fn reset(&mut self, odd_cycle: bool)
+/*        ensures sem { self.new ≡ specs.noise_reset self.old odd_cycle }*/
+    {
+        self.timer_counter = if odd_cycle { NOISE_RESET_TIMER + 1 } else { NOISE_RESET_TIMER };
+    }
+
+    pub fn period_value(&self) -> u16
+/*        ensures sem { result ≡ specs.noise_period_value self.now }*/
+    {
+        let index = (self.period_index & 0x0F) as usize;
+        if self.pal {
+            NOISE_PERIOD_PAL[index]
+        } else {
+            NOISE_PERIOD_NTSC[index]
+        }
+    }
+
+    /// Writes register offset 0-3 ($400C-$400F). Offset 1 ($400D) is unused.
+    pub fn write(&mut self, reg: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.noise_write self.old reg «data» }*/
+    {
+        match reg {
+            0 => {
+                self.length.set_halt((data & 0x20) != 0);
+                self.envelope.write_control(data);
+            }
+            2 => {
+                self.mode = (data & 0x80) != 0;
+                self.period_index = data & 0x0F;
+            }
+            3 => {
+                self.length.load(data);
+                self.envelope.restart();
+            }
+            _ => {}
+        }
+    }
+
+    /// Clocks the noise timer (called once every CPU cycle).
+    /// Period table values are exact CPU cycles between LFSR shifts.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    pub fn clock_timer(&mut self)
+/*        ensures sem { self.new ≡ specs.noise_clock_timer self.old }*/
+    {
+        if self.timer_counter == 0 {
+            let period = self.period_value();
+            self.timer_counter = period.wrapping_sub(1);
+            self.clock_lfsr();
+        } else {
+            self.timer_counter = self.timer_counter.wrapping_sub(1);
+        }
+    }
+
+    /// Shifts the 15-bit LFSR right by 1, setting bit 14 to bit 0 XOR bit 6
+    /// (mode 1) or bit 0 XOR bit 1 (mode 0). From all zeros, its state at
+    /// power-on, it shifts in a 1.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    fn clock_lfsr(&mut self)
+/*        ensures sem { self.new ≡ specs.noise_clock_lfsr self.old }*/
+    {
+        let tap = if self.mode {
+            (self.shift >> 6) & 1
+        } else {
+            (self.shift >> 1) & 1
+        };
+        let feedback = if self.shift == 0 { 1 } else { (self.shift & 1) ^ tap };
+        self.shift = (self.shift >> 1) | (feedback << 14);
+    }
+
+    /// Quarter-frame clock (envelope).
+    pub fn clock_quarter_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.noise_clock_quarter_frame self.old }*/
+    {
+        self.envelope.clock();
+    }
+
+    /// Half-frame clock (length counter).
+    pub fn clock_half_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.noise_clock_half_frame self.old }*/
+    {
+        self.length.clock();
+    }
+
+    /// Current DAC input level (0-15). Silenced when LFSR bit 0 is 1 or the
+    /// length counter is 0.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    pub fn output(&self) -> u8
+/*        ensures { result ≤ 15 }*/
+/*        ensures sem { result ≡ specs.noise_output self.now }*/
+    {
+        if !self.length.is_active() || (self.shift & 1) != 0 {
+            0
+        } else {
+            self.envelope.output()
+        }
+    }
+}

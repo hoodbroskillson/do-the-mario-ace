@@ -1,0 +1,145 @@
+//! APU pulse channel (Pulse 1 at $4000-$4003, Pulse 2 at $4004-$4007).
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_Pulse
+//#![dialect(Rust)]
+
+use crate::envelope::Envelope;
+use crate::length::LengthCounter;
+use crate::sweep::Sweep;
+
+/// 8-step output waveforms for each of the four duty cycles.
+/// Hardware reads its internal table backward (0,7,6,5,4,3,2,1), which yields
+/// these sequences when indexed forward (0,1,2,3,4,5,6,7).
+/// https://www.nesdev.org/wiki/APU_Pulse
+const DUTY_TABLE: [u8; 32] = [
+    0, 1, 0, 0, 0, 0, 0, 0, // Duty 0: 12.5%
+    0, 1, 1, 0, 0, 0, 0, 0, // Duty 1: 25.0%
+    0, 1, 1, 1, 1, 0, 0, 0, // Duty 2: 50.0%
+    1, 0, 0, 1, 1, 1, 1, 1, // Duty 3: 25.0% negated
+];
+
+/// One pulse channel: duty sequencer, 11-bit timer, envelope, sweep, length.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pulse {
+    pub duty: u8,
+    pub duty_pos: u8,
+    pub timer_period: u16,
+    pub timer_counter: u16,
+    pub envelope: Envelope,
+    pub sweep: Sweep,
+    pub length: LengthCounter,
+/*    pub ghost duty_bound: { duty ≤ 3 },*/
+/*    pub ghost duty_pos_bound: { duty_pos ≤ 7 },*/
+/*    pub ghost period_bound: { timer_period ≤ 2047 },*/
+/*    pub ghost counter_bound: { timer_counter ≤ 2047 },*/
+}
+
+impl Pulse {
+    pub fn power_on(ones_complement: bool) -> Pulse
+/*        ensures sem { result ≡ specs.pulse_power_on ones_complement }*/
+    {
+        Pulse {
+            duty: 0,
+            duty_pos: 0,
+            timer_period: 0,
+            timer_counter: 0,
+            envelope: Envelope::power_on(),
+            sweep: Sweep::power_on(ones_complement),
+            length: LengthCounter::power_on(),
+        }
+    }
+
+    /// Writes register offset 0-3 ($4000-$4003 or $4004-$4007).
+    pub fn write(&mut self, reg: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.pulse_write self.old reg «data» }*/
+    {
+        match reg {
+            0 => {
+                self.duty = (data >> 6) & 0x03;
+                self.length.set_halt((data & 0x20) != 0);
+                self.envelope.write_control(data);
+            }
+            1 => {
+                self.sweep.write(data);
+            }
+            2 => {
+                self.timer_period = (self.timer_period & 0x0700) | (data as u16);
+            }
+            3 => {
+                let high = ((data as u16) & 0x07) << 8;
+                self.timer_period = (self.timer_period & 0x00FF) | high;
+                self.length.load(data);
+                self.duty_pos = 0;
+                self.envelope.restart();
+            }
+            _ => {}
+        }
+    }
+
+    /// Clocks the pulse timer (called once every APU cycle = 2 CPU cycles).
+    pub fn clock_timer(&mut self)
+/*        ensures sem { self.new ≡ specs.pulse_clock_timer self.old }*/
+    {
+        if self.timer_counter == 0 {
+            self.timer_counter = self.timer_period;
+            self.duty_pos = self.duty_pos.wrapping_add(1) & 0x07;
+        } else {
+            self.timer_counter = self.timer_counter.wrapping_sub(1);
+        }
+    }
+
+    /// Quarter-frame clock (envelope).
+    pub fn clock_quarter_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.pulse_clock_quarter_frame self.old }*/
+    {
+        self.envelope.clock();
+    }
+
+    /// Half-frame clock (length counter and sweep).
+    pub fn clock_half_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.pulse_clock_half_frame self.old }*/
+    {
+        self.length.clock();
+        if let Some(new_period) = self.sweep.clock(self.timer_period) {
+            self.timer_period = new_period & 0x07FF;
+        }
+    }
+
+    /// Current DAC input level (0-15). When `swapped_duty` is true, swaps
+    /// duty 1 (25%) and duty 2 (50%), modelling UMC clone CPUs such as
+    /// UA6527 / UA6527P / UA6540.
+    /// https://www.nesdev.org/wiki/APU_Pulse
+    /// https://www.nesdev.org/wiki/CPU_variants
+    pub fn output_for(&self, swapped_duty: bool) -> u8
+/*        ensures { result ≤ 15 }*/
+/*        ensures sem { result ≡ specs.pulse_output_for self.now swapped_duty }*/
+    {
+        if !self.length.is_active() || self.sweep.is_muting(self.timer_period) {
+            return 0;
+        }
+        let eff_duty = if swapped_duty {
+            match self.duty {
+                1 => 2,
+                2 => 1,
+                d => d,
+            }
+        } else {
+            self.duty
+        };
+        let index = ((eff_duty as usize) << 3) | (self.duty_pos as usize);
+        if DUTY_TABLE[index] == 0 {
+            0
+        } else {
+            self.envelope.output()
+        }
+    }
+
+    /// Current DAC input level (0-15) with standard Ricoh 2A03/2A07 duty cycles.
+    /// https://www.nesdev.org/wiki/APU_Pulse
+    pub fn output(&self) -> u8
+/*        ensures { result ≤ 15 }*/
+/*        ensures sem { result ≡ specs.pulse_output self.now }*/
+    {
+        self.output_for(false)
+    }
+}

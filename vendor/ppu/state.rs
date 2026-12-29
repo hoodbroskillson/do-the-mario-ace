@@ -1,0 +1,597 @@
+//! Canonical little-endian serialization for the 2C02 PPU state.
+//!
+//! `save` writes every field of `Ppu`. `key` omits:
+//! - `frame` and `vblanks` (monotonic counters never read by PPU logic)
+//! - `power_on_oam`, `power_on_palette`, `power_on_vblank`, and
+//!   `power_on_sprite_overflow` (applied once at `power_on` and never read
+//!   again, not even on reset)
+//! `latch_decay_dots` and `warmup_enabled` are kept in `key` because
+//! `tick_decay` and `reset` still read them.
+//#![dialect(Rust)]
+
+use cart::Region;
+
+use crate::background::BgState;
+use crate::pixel::PixelState;
+use crate::sprites::SpriteState;
+use crate::timing;
+use crate::Ppu;
+
+/// Why a saved PPU section was rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PpuStateError {
+    Truncated,
+    InvalidBool(u8),
+    InvalidEnumTag(u8),
+    InvalidValue,
+    RegionMismatch,
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_bool v }*/
+{
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u16 v }*/
+{
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u64 v }*/
+{
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.ppu_get_u8 «data».now pos.old pos.new result }*/
+{
+    if *pos >= data.len() {
+        return Err(PpuStateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.ppu_get_bool «data».now pos.old pos.new result }*/
+{
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PpuStateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.ppu_get_u16 «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 2 {
+        return Err(PpuStateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn get_u64(data: &[u8], pos: &mut usize) -> Result<u64, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_u64 «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 8 {
+        return Err(PpuStateError::Truncated);
+    }
+    let mut buf = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        buf[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 8;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn get_bytes(data: &[u8], pos: &mut usize, dst: &mut [u8]) -> Result<(), PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec {
+        elim result [
+          Ok _ ↦
+            (pos.old ≤ pos.new)
+            × (pos.new ≤ length «data».now)
+            × (specs.decode_fixed_bytes (length dst.old) (drop pos.old «data».now) ≡ Ok (dst.new, drop pos.new «data».now))
+        | Err e ↦
+            (pos.new ≤ length «data».now)
+            × (specs.decode_fixed_bytes (length dst.old) (drop pos.old «data».now) ≡ Err e)
+        ]
+    }*/
+{
+    let n = dst.len();
+    if data.len() - *pos < n {
+        return Err(PpuStateError::Truncated);
+    }
+    let mut i = 0;
+    while i < n {
+        dst[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += n;
+    Ok(())
+}
+
+fn encode_region(region: Region) -> u8
+/*    ensures codec { result ≡ specs.encode_region_tag region }*/
+{
+    match region {
+        Region::Ntsc => 0,
+        Region::Pal => 1,
+        Region::Dendy => 2,
+    }
+}
+
+fn decode_region(tag: u8) -> Result<Region, PpuStateError>
+/*    ensures codec { result ≡ specs.decode_region_tag tag }*/
+{
+    match tag {
+        0 => Ok(Region::Ntsc),
+        1 => Ok(Region::Pal),
+        2 => Ok(Region::Dendy),
+        _ => Err(PpuStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn save_bg(bg: &BgState, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_bg bg.now }*/
+{
+    out.push(bg.latch_nt);
+    out.push(bg.latch_at);
+    out.push(bg.latch_lo);
+    out.push(bg.latch_hi);
+    put_u16(out, bg.shift_pat_lo);
+    put_u16(out, bg.shift_pat_hi);
+    put_u16(out, bg.shift_at_lo);
+    put_u16(out, bg.shift_at_hi);
+    put_bool(out, bg.early);
+    put_bool(out, bg.was_on);
+    out.push(bg.next_access);
+    out.push(bg.addr_high);
+}
+
+fn load_bg(data: &[u8], pos: &mut usize) -> Result<BgState, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_bg «data».now pos.old pos.new result }*/
+{
+    let latch_nt = get_u8(data, pos)?;
+    let latch_at = get_u8(data, pos)?;
+    let latch_lo = get_u8(data, pos)?;
+    let latch_hi = get_u8(data, pos)?;
+    let shift_pat_lo = get_u16(data, pos)?;
+    let shift_pat_hi = get_u16(data, pos)?;
+    let shift_at_lo = get_u16(data, pos)?;
+    let shift_at_hi = get_u16(data, pos)?;
+    let early = get_bool(data, pos)?;
+    let was_on = get_bool(data, pos)?;
+    let next_access = get_u8(data, pos)?;
+    if next_access > super::PPUDATA_PENDING_MAX {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let addr_high = get_u8(data, pos)?;
+    if addr_high > 0x3F {
+        return Err(PpuStateError::InvalidValue);
+    }
+    Ok(BgState {
+        latch_nt,
+        latch_at,
+        latch_lo,
+        latch_hi,
+        shift_pat_lo,
+        shift_pat_hi,
+        shift_at_lo,
+        shift_at_hi,
+        early,
+        was_on,
+        next_access,
+        addr_high,
+    })
+}
+
+fn save_spr(spr: &SpriteState, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_spr spr.now }*/
+{
+    out.extend_from_slice(&spr.secondary_oam);
+    out.push(spr.oam2_addr);
+    put_bool(out, spr.oam2_overflow);
+    out.push(spr.eval_copy_step);
+    put_bool(out, spr.eval_end);
+    put_bool(out, spr.sprite0_in_next);
+    out.push(spr.oam_read_latch);
+    out.push(spr.eval_from);
+    put_bool(out, spr.eval_copies);
+    out.push(spr.addr_held);
+    put_bool(out, spr.addr_copies);
+    out.push(spr.fetch_tile);
+    out.push(spr.fetch_attr);
+    put_u16(out, spr.fetch_row);
+    out.extend_from_slice(&spr.pat_lo);
+    out.extend_from_slice(&spr.pat_hi);
+    out.extend_from_slice(&spr.attr);
+    out.extend_from_slice(&spr.x);
+    let mut i = 0;
+    while i < 8 {
+        put_bool(out, spr.is_zero[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 8 {
+        put_bool(out, spr.active[j]);
+        j += 1;
+    }
+    put_bool(out, spr.counting_reset_pending);
+    put_bool(out, spr.row_turns);
+}
+
+fn load_spr(data: &[u8], pos: &mut usize) -> Result<SpriteState, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_spr «data».now pos.old pos.new result }*/
+{
+    let mut secondary_oam = [0u8; 32];
+    get_bytes(data, pos, &mut secondary_oam)?;
+    let oam2_addr = get_u8(data, pos)?;
+    let oam2_overflow = get_bool(data, pos)?;
+    let eval_copy_step = get_u8(data, pos)?;
+    let eval_end = get_bool(data, pos)?;
+    let sprite0_in_next = get_bool(data, pos)?;
+    let oam_read_latch = get_u8(data, pos)?;
+    let eval_from = get_u8(data, pos)?;
+    let eval_copies = get_bool(data, pos)?;
+    let addr_held = get_u8(data, pos)?;
+    let addr_copies = get_bool(data, pos)?;
+    let fetch_tile = get_u8(data, pos)?;
+    let fetch_attr = get_u8(data, pos)?;
+    let fetch_row = get_u16(data, pos)?;
+    if oam2_addr > 31 || eval_copy_step > 3 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let mut pat_lo = [0u8; 8];
+    let mut pat_hi = [0u8; 8];
+    let mut attr = [0u8; 8];
+    let mut x = [0u8; 8];
+    let mut is_zero = [false; 8];
+    let mut active = [false; 8];
+    get_bytes(data, pos, &mut pat_lo)?;
+    get_bytes(data, pos, &mut pat_hi)?;
+    get_bytes(data, pos, &mut attr)?;
+    get_bytes(data, pos, &mut x)?;
+    let mut i = 0;
+    while i < 8 {
+        is_zero[i] = get_bool(data, pos)?;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 8 {
+        active[j] = get_bool(data, pos)?;
+        j += 1;
+    }
+    let counting_reset_pending = get_bool(data, pos)?;
+    let row_turns = get_bool(data, pos)?;
+    Ok(SpriteState {
+        secondary_oam,
+        oam2_addr,
+        oam2_overflow,
+        eval_copy_step,
+        eval_end,
+        sprite0_in_next,
+        oam_read_latch,
+        eval_from,
+        eval_copies,
+        addr_held,
+
+        addr_copies,
+        fetch_tile,
+        fetch_attr,
+        fetch_row,
+        pat_lo,
+        pat_hi,
+        attr,
+        x,
+        is_zero,
+        active,
+        counting_reset_pending,
+        row_turns,
+    })
+}
+
+fn save_pixel(pixel: &PixelState, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_pixel pixel.now }*/
+{
+    out.push(pixel.tile_lo);
+    out.push(pixel.tile_hi);
+    out.push(pixel.attr_lo);
+    out.push(pixel.attr_hi);
+    out.push(pixel.sprite);
+    out.push(pixel.fine_x);
+    out.push(pixel.mask);
+    out.push(pixel.out[0]);
+    out.push(pixel.out[1]);
+    out.push(pixel.color);
+    out.push(pixel.own);
+}
+
+fn load_pixel(data: &[u8], pos: &mut usize) -> Result<PixelState, PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_pixel «data».now pos.old pos.new result }*/
+{
+    let tile_lo = get_u8(data, pos)?;
+    let tile_hi = get_u8(data, pos)?;
+    let attr_lo = get_u8(data, pos)?;
+    let attr_hi = get_u8(data, pos)?;
+    let sprite = get_u8(data, pos)?;
+    let fine_x = get_u8(data, pos)?;
+    let mask = get_u8(data, pos)?;
+    let out0 = get_u8(data, pos)?;
+    let out1 = get_u8(data, pos)?;
+    let color = get_u8(data, pos)?;
+    let own = get_u8(data, pos)?;
+    if fine_x > 7 || out0 > 31 || out1 > 31 || color > 63 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    if own > 63 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    Ok(PixelState {
+        tile_lo, tile_hi, attr_lo, attr_hi, sprite, fine_x, mask, out: [out0, out1], color,
+        own,
+    })
+}
+
+fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_common include_full ppu.now }*/
+{
+    out.push(encode_region(ppu.region));
+    put_u16(out, ppu.scanline);
+    put_u16(out, ppu.dot);
+    if include_full {
+        put_u64(out, ppu.frame);
+        put_u64(out, ppu.vblanks);
+    }
+    out.extend_from_slice(&ppu.ciram);
+    out.extend_from_slice(&ppu.oam);
+    out.extend_from_slice(&ppu.palette);
+    put_u64(out, ppu.latch_decay_dots);
+    if include_full {
+        out.extend_from_slice(&ppu.power_on_oam);
+        out.extend_from_slice(&ppu.power_on_palette);
+        put_bool(out, ppu.power_on_vblank);
+        put_bool(out, ppu.power_on_sprite_overflow);
+    }
+    put_bool(out, ppu.warmup_enabled);
+    put_bool(out, ppu.oam_prerender_copy);
+    put_bool(out, ppu.reset_wired);
+    put_bool(out, ppu.memories_readable);
+    put_bool(out, ppu.skips_dot);
+    out.push(ppu.restart_dot);
+    put_bool(out, ppu.slow_rise);
+
+    out.push(ppu.ctrl);
+    out.push(ppu.mask);
+    put_bool(out, ppu.rendering_active);
+    put_bool(out, ppu.mask_next_active);
+    out.push(ppu.mask_delay);
+    out.push(ppu.v_copy_delay);
+    out.push(ppu.oam_addr);
+    put_u16(out, ppu.v);
+    put_u16(out, ppu.t);
+    out.push(ppu.fine_x);
+    put_bool(out, ppu.w);
+    out.push(ppu.read_buffer);
+    out.push(ppu.addr_latch);
+    out.push(ppu.bus_data);
+    out.push(ppu.ppudata_read_pending);
+    out.push(ppu.latch_follows);
+    out.push(ppu.ctrl_out);
+    out.push(ppu.mask_out);
+    out.push(ppu.out_wait);
+    out.push(ppu.io_latch);
+    let mut i = 0;
+    while i < 8 {
+        put_u64(out, ppu.latch_age[i]);
+        i += 1;
+    }
+
+    put_bool(out, ppu.vblank);
+    put_bool(out, ppu.sprite0_hit);
+    put_bool(out, ppu.sprite_overflow);
+    put_bool(out, ppu.sprite_overflow_pending);
+    put_bool(out, ppu.suppress_vbl);
+    put_bool(out, ppu.suppress_nmi);
+    put_bool(out, ppu.odd_frame);
+    put_bool(out, ppu.warming_up);
+
+    save_bg(&ppu.bg, out);
+    save_spr(&ppu.spr, out);
+    save_pixel(&ppu.pixel, out);
+}
+
+/// Appends the full canonical encoding of `ppu` to `out`.
+pub fn save(ppu: &Ppu, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_ppu ppu.now }*/
+/*    ensures valid { specs.PpuValid ppu.now }*/
+/*    ensures roundtrip { specs.decode_ppu ppu.now.region (specs.encode_ppu ppu.now) ≡ Ok (ppu.now, []) }*/
+{
+/*    prove! { specs.PpuValid ppu.now }*/;
+    write_common(ppu, true, out);
+}
+
+/// Appends the search-key encoding of `ppu` (without `frame`, `vblanks`,
+/// `power_on_oam`, `power_on_palette`, `power_on_vblank`, and
+/// `power_on_sprite_overflow`) to `out`.
+pub fn key(ppu: &Ppu, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_key ppu.now }*/
+/*    ensures valid { specs.PpuKeyValid ppu.now }*/
+/*    ensures key_injective {
+        (other : types.Ppu) →
+        specs.PpuKeyValid other →
+        specs.encode_key ppu.now ≡ specs.encode_key other →
+        specs.KeyEq ppu.now other
+    }*/
+{
+/*    prove! { specs.PpuKeyValid ppu.now }*/;
+    write_common(ppu, false, out);
+}
+
+fn load_regs_and_flags(data: &[u8], pos: &mut usize, ppu: &mut Ppu) -> Result<(), PpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec {
+        elim result [
+          Ok _ ↦
+            (pos.old ≤ pos.new)
+            × (pos.new ≤ length «data».now)
+            × (specs.decode_regs_and_flags ppu.old (drop pos.old «data».now) ≡ Ok (ppu.new, drop pos.new «data».now))
+        | Err e ↦
+            (pos.new ≤ length «data».now)
+            × (specs.decode_regs_and_flags ppu.old (drop pos.old «data».now) ≡ Err e)
+        ]
+    }*/
+{
+    let ctrl = get_u8(data, pos)?;
+    let mask = get_u8(data, pos)?;
+    let rendering_active = get_bool(data, pos)?;
+    let mask_next_active = get_bool(data, pos)?;
+    let mask_delay = get_u8(data, pos)?;
+    let v_copy_delay = get_u8(data, pos)?;
+    if mask_delay > super::MASK_WAIT_MAX || v_copy_delay > super::V_COPY_WAIT_MAX {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let oam_addr = get_u8(data, pos)?;
+    let v = get_u16(data, pos)?;
+    let t = get_u16(data, pos)?;
+    let fine_x = get_u8(data, pos)?;
+    if v > 0x7FFF || t > 0x7FFF || fine_x > 7 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let w = get_bool(data, pos)?;
+    let read_buffer = get_u8(data, pos)?;
+    let addr_latch = get_u8(data, pos)?;
+    let bus_data = get_u8(data, pos)?;
+    let ppudata_read_pending = get_u8(data, pos)?;
+    let latch_follows = get_u8(data, pos)?;
+    let ctrl_out = get_u8(data, pos)?;
+    let mask_out = get_u8(data, pos)?;
+    let out_wait = get_u8(data, pos)?;
+    if ppudata_read_pending > super::PPUDATA_PENDING_MAX
+        || latch_follows > 1
+        || out_wait > super::MASK_WAIT_MAX
+    {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let io_latch = get_u8(data, pos)?;
+    let mut latch_age = [0u64; 8];
+    let mut i = 0;
+    while i < 8 {
+        latch_age[i] = get_u64(data, pos)?;
+        i += 1;
+    }
+    let vblank = get_bool(data, pos)?;
+    let sprite0_hit = get_bool(data, pos)?;
+    let sprite_overflow = get_bool(data, pos)?;
+    let sprite_overflow_pending = get_bool(data, pos)?;
+    let suppress_vbl = get_bool(data, pos)?;
+    let suppress_nmi = get_bool(data, pos)?;
+    let odd_frame = get_bool(data, pos)?;
+    let warming_up = get_bool(data, pos)?;
+    ppu.ctrl = ctrl;
+    ppu.mask = mask;
+    ppu.rendering_active = rendering_active;
+    ppu.mask_next_active = mask_next_active;
+    ppu.mask_delay = mask_delay;
+    ppu.v_copy_delay = v_copy_delay;
+    ppu.oam_addr = oam_addr;
+    ppu.v = v;
+    ppu.t = t;
+    ppu.fine_x = fine_x;
+    ppu.w = w;
+    ppu.read_buffer = read_buffer;
+    ppu.addr_latch = addr_latch;
+    ppu.bus_data = bus_data;
+    ppu.ppudata_read_pending = ppudata_read_pending;
+    ppu.latch_follows = latch_follows;
+    ppu.ctrl_out = ctrl_out;
+    ppu.mask_out = mask_out;
+    ppu.out_wait = out_wait;
+    ppu.io_latch = io_latch;
+    ppu.latch_age = latch_age;
+    ppu.vblank = vblank;
+    ppu.sprite0_hit = sprite0_hit;
+    ppu.sprite_overflow = sprite_overflow;
+    ppu.sprite_overflow_pending = sprite_overflow_pending;
+    ppu.suppress_vbl = suppress_vbl;
+    ppu.suppress_nmi = suppress_nmi;
+    ppu.odd_frame = odd_frame;
+    ppu.warming_up = warming_up;
+    Ok(())
+}
+
+/// Reads and validates a `Ppu` for `expect_region` from `data`.
+pub fn load(data: &[u8], expect_region: Region) -> Result<(Ppu, usize), PpuStateError>
+/*    ensures codec {
+        elim result [
+          Ok pair ↦
+            (pair.1 ≤ length «data».now)
+            × (specs.decode_ppu expect_region «data».now ≡ Ok (pair.0, drop pair.1 «data».now))
+            × specs.PpuValid pair.0
+        | Err e ↦ specs.decode_ppu expect_region «data».now ≡ Err e
+        ]
+    }*/
+{
+    let mut pos = 0;
+    let region = decode_region(get_u8(data, &mut pos)?)?;
+    if encode_region(region) != encode_region(expect_region) {
+        return Err(PpuStateError::RegionMismatch);
+    }
+    let t = timing::region_timing(region);
+    let scanline = get_u16(data, &mut pos)?;
+    let dot = get_u16(data, &mut pos)?;
+    if scanline >= t.lines_per_frame || dot >= t.dots_per_line {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let mut ppu = Ppu::power_on(region);
+    ppu.scanline = scanline;
+    ppu.dot = dot;
+    ppu.frame = get_u64(data, &mut pos)?;
+    ppu.vblanks = get_u64(data, &mut pos)?;
+    get_bytes(data, &mut pos, &mut ppu.ciram)?;
+    get_bytes(data, &mut pos, &mut ppu.oam)?;
+    get_bytes(data, &mut pos, &mut ppu.palette)?;
+    ppu.latch_decay_dots = get_u64(data, &mut pos)?;
+    get_bytes(data, &mut pos, &mut ppu.power_on_oam)?;
+    get_bytes(data, &mut pos, &mut ppu.power_on_palette)?;
+    ppu.power_on_vblank = get_bool(data, &mut pos)?;
+    ppu.power_on_sprite_overflow = get_bool(data, &mut pos)?;
+    ppu.warmup_enabled = get_bool(data, &mut pos)?;
+    ppu.oam_prerender_copy = get_bool(data, &mut pos)?;
+    ppu.reset_wired = get_bool(data, &mut pos)?;
+    ppu.memories_readable = get_bool(data, &mut pos)?;
+    ppu.skips_dot = get_bool(data, &mut pos)?;
+    ppu.restart_dot = get_u8(data, &mut pos)?;
+    ppu.slow_rise = get_bool(data, &mut pos)?;
+    load_regs_and_flags(data, &mut pos, &mut ppu)?;
+    ppu.bg = load_bg(data, &mut pos)?;
+    ppu.spr = load_spr(data, &mut pos)?;
+    ppu.pixel = load_pixel(data, &mut pos)?;
+    Ok((ppu, pos))
+}

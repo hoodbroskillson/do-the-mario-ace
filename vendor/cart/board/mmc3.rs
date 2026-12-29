@@ -1,0 +1,462 @@
+//! MMC3 / TxROM (iNES mapper 4): flexible 8 KiB PRG and 1/2 KiB CHR banking,
+//! dynamic mirroring, PRG RAM protect, and PPU A12 rising-edge IRQ counter.
+//!
+//! https://www.nesdev.org/wiki/MMC3
+//!
+//! Acclaim's MC-ACC (submapper 3) counts otherwise. A real cartridge was measured in
+//! https://forums.nesdev.org/viewtopic.php?p=242427#p242427: it takes every pulse of A12, however
+//! short, the first of each eight clocks the counter, and a write to $C001 starts the eight again.
+//! A pulse counts when A12 falls: https://forums.nesdev.org/viewtopic.php?p=116691#p116691
+//#![dialect(Rust)]
+
+use super::{
+    Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr,
+    write_prg_ram,
+};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+/// Falls of M2 that must find PPU A12 low before its next rise clocks the counter. The chip
+/// has three flip-flops in a row, clocked as M2 falls, and A12 clears them all when it goes high:
+/// "The IRQ timer is ticked after PPU_A12 has been low for 3 falling edges of M2"
+/// (https://github.com/furrtek/SiliconRE/tree/master/Nintendo/MMC3C).
+///
+/// Between two tiles of a line A12 is low for 4 dots, which hold one or two falls. With the background
+/// at `$1000` that goes for the start of a line too, because dot 0 puts out a pattern address. In an odd frame
+/// of an NTSC console dot 0 of the first line still shows a nametable address, and A12 is low for 8 dots.
+/// They hold two or three falls, by the phase of the clocks, so on some starts every second frame has a clock
+/// too many: "the missing dot on the 2C02 causes the very first scanline to sometimes count twice".
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+const A12_LOW_THRESHOLD: u8 = 3;
+
+/// Hardware revision difference for MMC3-family IRQ counter and RAM protection.
+/// - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// - https://www.nesdev.org/wiki/MMC6
+/// - https://www.nesdev.org/wiki/NES_2.0_submappers
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3Revision {
+    /// Sharp MMC3B / MMC3C ("normal"): fires an IRQ on every clock while the
+    /// counter ends at 0 (including reloads to 0). NES 2.0 submapper 0 default.
+    SharpB,
+    /// Sharp MMC3A and NEC MMC3 ("alt"): fires an IRQ only when the counter
+    /// transitions to 0 from non-zero or via an explicit `$C001` reload.
+    /// NES 2.0 submapper 4.
+    Alt,
+    /// Nintendo MMC6: 1 KiB internal PRG RAM at `$7000-$7FFF` with independent
+    /// read/write enable per 512-byte half (`$8000` bit 5 and `$A001` bits
+    /// 7..=4), and Sharp MMC3 IRQ behaviour. NES 2.0 submapper 1.
+    Mmc6,
+    /// Acclaim MC-ACC: a counter clocked by every eighth fall of A12. A latch of 0 gives an
+    /// interrupt on each clock, as on the Sharp chips: 241 in a frame, measured in
+    /// https://forums.nesdev.org/viewtopic.php?p=128148#p128148. NES 2.0 submapper 3.
+    McAcc,
+    /// NEC MMC3A: interrupts as `Alt`, but $C001 sets the counter's bits 4 to 7.
+    /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+    /// UNPINNED: no test ROM or recording tells the NEC chips' bits apart.
+    NecA,
+    /// NEC MMC3B and MMC3C: interrupts as `Alt`, but $C001 sets all of the counter's bits.
+    NecB,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc3 {
+    /// $8000 (even): CP---BBB (CHR inversion, PRG mode, register select).
+    pub bank_select: u8,
+    /// R0-R1: 2 KiB CHR banks (bit 0 ignored); R2-R5: 1 KiB CHR banks;
+    /// R6-R7: 8 KiB PRG banks (6-bit).
+    pub regs: [u8; 8],
+    /// $A000 (even) bit 0: false = vertical, true = horizontal.
+    pub mirror_horizontal: bool,
+    /// $A001 (odd) bit 7.
+    pub prg_ram_enable: bool,
+    /// $A001 (odd) bit 6.
+    pub prg_ram_write_protect: bool,
+    /// MMC6 $A001 (odd) bits 7..=4 (`HhLl`), stored shifted right by 4:
+    /// bit 3 = upper read, bit 2 = upper write, bit 1 = lower read, bit 0 = lower write.
+    /// https://www.nesdev.org/wiki/MMC6
+    pub mmc6_ram_protect: u8,
+    /// $C000 (even): IRQ counter reload value.
+    pub irq_latch: u8,
+    pub irq_counter: u8,
+    /// Set by writes to $C001 (odd); cleared on next filtered A12 rise.
+    pub irq_reload: bool,
+    /// The last clock answered a write to $C001. Until the next one another write can't ask for
+    /// a reload; it still sets the counter's high bits.
+    pub irq_reload_held: bool,
+    pub irq_enabled: bool,
+    pub irq_pending: bool,
+    /// Revision controlling IRQ behaviour when latch is 0. Defaults to `SharpB`.
+    pub revision: Mmc3Revision,
+    /// Last sampled state of PPU A12.
+    pub a12_last: bool,
+    /// Consecutive CPU cycles observed while PPU A12 is low (saturated at 8). On the MC-ACC
+    /// instead the pulses of A12 since the last that clocked the counter, 0 to 7.
+    /// UNPINNED: that this starts at 0.
+    pub a12_low_cycles: u8,
+/*    ghost a12_low_cycles_ok: { a12_low_cycles ≤ 8 },*/
+/*    ghost mmc6_ram_protect_ok: { mmc6_ram_protect ≤ 15 },*/
+}
+
+fn read_mmc6_ram(prg_ram: &[u8], protect: u8, addr: u16) -> Option<u8>
+/*    ensures sem { result ≡ specs.mmc6_read_ram prg_ram.now protect addr }*/
+{
+    if addr < 0x7000 || prg_ram.is_empty() || (protect & 0x0A) == 0 {
+        return None;
+    }
+    let upper = (addr & 0x0200) != 0;
+    let enabled = if upper {
+        (protect & 0x08) != 0
+    } else {
+        (protect & 0x02) != 0
+    };
+    if !enabled {
+        return Some(0);
+    }
+    let base: usize = if upper { 512 } else { 0 };
+    let at = (base + ((addr & 0x01FF) as usize)) % prg_ram.len();
+    Some(prg_ram[at])
+}
+
+fn write_mmc6_ram(prg_ram: &mut [u8], protect: u8, addr: u16, data: u8)
+/*    ensures sem { prg_ram.new ≡ specs.mmc6_write_ram prg_ram.old protect addr «data» }*/
+{
+    if addr < 0x7000 || prg_ram.is_empty() {
+        return;
+    }
+    let upper = (addr & 0x0200) != 0;
+    let writable = if upper {
+        (protect & 0x0C) == 0x0C
+    } else {
+        (protect & 0x03) == 0x03
+    };
+    if writable {
+        let base: usize = if upper { 512 } else { 0 };
+        let at = (base + ((addr & 0x01FF) as usize)) % prg_ram.len();
+        prg_ram[at] = data;
+    }
+}
+
+impl Mmc3 {
+    pub fn new() -> Mmc3
+/*        ensures sem { result ≡ specs.mmc3_new }*/
+    {
+        Mmc3::with_revision(Mmc3Revision::SharpB)
+    }
+
+    pub fn with_revision(revision: Mmc3Revision) -> Mmc3
+/*        ensures sem { result ≡ specs.mmc3_with_revision revision }*/
+    {
+        let prg_ram_enable = match revision {
+            Mmc3Revision::Mmc6 => false,
+            _ => true,
+        };
+        Mmc3 {
+            bank_select: 0,
+            regs: [0; 8],
+            mirror_horizontal: false,
+            // Power-on register contents are unspecified on real MMC3; defaulting
+            // PRG RAM enabled and writable matches common emulator behaviour.
+            // On MMC6, PRG RAM starts disabled until $8000 bit 5 is set.
+            prg_ram_enable,
+            prg_ram_write_protect: false,
+            mmc6_ram_protect: 0,
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_reload: false,
+            irq_reload_held: false,
+            irq_enabled: false,
+            irq_pending: false,
+            revision,
+            a12_last: false,
+            a12_low_cycles: 0,
+        }
+    }
+
+    fn is_mmc6(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3_is_mmc6 self.now }*/
+    {
+        match self.revision {
+            Mmc3Revision::Mmc6 => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_mcacc(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3_is_mcacc self.now }*/
+    {
+        match self.revision {
+            Mmc3Revision::McAcc => true,
+            _ => false,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.mmc3_arrangement self.now }*/
+    {
+        if self.mirror_horizontal {
+            Arrangement::Horizontal
+        } else {
+            Arrangement::Vertical
+        }
+    }
+
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3_irq self.now }*/
+    {
+        self.irq_pending
+    }
+
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc3_cpu_clock self.old }*/
+    {
+        if !self.is_mcacc() && !self.a12_last && self.a12_low_cycles < 8 {
+            self.a12_low_cycles += 1;
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.mmc3_ppu_addr self.old addr }*/
+    {
+        let a12 = (addr & 0x1000) != 0;
+        if self.is_mcacc() {
+            self.watch_pulse(a12);
+        } else {
+            self.watch_rise(a12);
+        }
+        self.a12_last = a12;
+    }
+
+    fn watch_rise(&mut self, a12: bool)
+/*        ensures sem { self.new ≡ specs.mmc3_watch_rise self.old a12 }*/
+    {
+        if a12 && !self.a12_last && self.a12_low_cycles >= A12_LOW_THRESHOLD {
+            self.clock_irq();
+        }
+        if a12 {
+            self.a12_low_cycles = 0;
+        }
+    }
+
+    /// The MC-ACC: the end of a pulse, the first of eight.
+    fn watch_pulse(&mut self, a12: bool)
+/*        ensures sem { self.new ≡ specs.mmc3_watch_pulse self.old a12 }*/
+    {
+        if self.a12_last && !a12 {
+            if self.a12_low_cycles == 0 {
+                self.clock_irq();
+            }
+            self.a12_low_cycles = (self.a12_low_cycles + 1) & 0x07;
+        }
+    }
+
+    /// Whether a counter that stays at 0 gives no further interrupt.
+    fn irq_on_change(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc3_irq_on_change self.now }*/
+    {
+        match self.revision {
+            Mmc3Revision::Alt => true,
+            Mmc3Revision::NecA => true,
+            Mmc3Revision::NecB => true,
+            _ => false,
+        }
+    }
+
+    /// The bits of the counter that a write to $C001 sets at once.
+    fn restart_bits(&self) -> u8
+/*        ensures sem { result ≡ specs.mmc3_restart_bits self.now }*/
+    {
+        match self.revision {
+            Mmc3Revision::NecA => 0xF0,
+            Mmc3Revision::NecB => 0xFF,
+            _ => 0x80,
+        }
+    }
+
+    /// A write to $C001: the counter goes above 127 at once, and the next clock reloads it. If
+    /// the last clock was already such a reload, the chip misses the request, and the next
+    /// clock counts down from there.
+    /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+    /// On a Sharp MMC3B with $C000 = 0 and $C001 written in every interrupt this gives two
+    /// lines with an interrupt, the next two 129 lines below them, as in the picture of
+    /// https://forums.nesdev.org/viewtopic.php?p=260948#p260948; its cause is in
+    /// https://forums.nesdev.org/viewtopic.php?p=261236#p261236.
+    /// UNPINNED: that the MMC6 does as the Sharp chips. What the MC-ACC does isn't known; it
+    /// clears the counter here and never misses a request.
+    fn restart_irq(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc3_restart_irq self.old }*/
+    {
+        if self.is_mcacc() {
+            self.irq_counter = 0;
+            self.irq_reload = true;
+            self.a12_low_cycles = 0;
+        } else {
+            self.irq_counter |= self.restart_bits();
+            if !self.irq_reload_held {
+                self.irq_reload = true;
+            }
+        }
+    }
+
+    pub fn clock_irq(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc3_clock_irq self.old }*/
+    {
+        let was_zero = self.irq_counter == 0;
+        let reloaded = self.irq_reload;
+        if was_zero || reloaded {
+            self.irq_counter = self.irq_latch;
+            self.irq_reload = false;
+        } else {
+            self.irq_counter = self.irq_counter.wrapping_sub(1);
+        }
+        self.irq_reload_held = reloaded;
+        let fire = self.irq_counter == 0 && (!self.irq_on_change() || !was_zero || reloaded);
+        if fire && self.irq_enabled {
+            self.irq_pending = true;
+        }
+    }
+
+    /// The bank register `index`, 0 to 7.
+    pub fn bank(&self, index: usize) -> usize
+/*        requires inside { index < 8 }*/
+/*        ensures small { result < 256 }*/
+/*        ensures sem { result ≡ specs.mmc3_reg self.now index }*/
+    {
+        self.regs[index] as usize
+    }
+
+    fn prg_bank(&self, prg_len: usize, addr: u16) -> usize
+/*        requires in_range { 32768 ≤ addr }*/
+/*        ensures sem { result ≡ specs.mmc3_prg_bank self.now prg_len addr }*/
+    {
+        let slot = ((addr as usize) - 0x8000) >> 13;
+        let mode1 = (self.bank_select & 0x40) != 0;
+        match slot {
+            0 => {
+                if mode1 {
+                    second_last_bank(prg_len, PRG_8K)
+                } else {
+                    self.regs[6] as usize
+                }
+            }
+            1 => self.regs[7] as usize,
+            2 => {
+                if mode1 {
+                    self.regs[6] as usize
+                } else {
+                    second_last_bank(prg_len, PRG_8K)
+                }
+            }
+            _ => last_bank(prg_len, PRG_8K),
+        }
+    }
+
+    pub fn chr_bank(&self, addr: u16) -> usize
+/*        ensures small { result < 256 }*/
+/*        ensures sem { result ≡ specs.mmc3_chr_bank self.now addr }*/
+    {
+        let invert = (self.bank_select & 0x80) != 0;
+        let raw_slot = ((addr as usize) >> 10) & 0x07;
+        let slot = if invert { raw_slot ^ 0x04 } else { raw_slot };
+        let bank = match slot {
+            0 => self.regs[0] & 0xFE,
+            1 => (self.regs[0] & 0xFE) | 1,
+            2 => self.regs[1] & 0xFE,
+            3 => (self.regs[1] & 0xFE) | 1,
+            4 => self.regs[2],
+            5 => self.regs[3],
+            6 => self.regs[4],
+            _ => self.regs[5],
+        };
+        bank as usize
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.mmc3_cpu_read self.now prg.now prg_ram.now addr }*/
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = self.prg_bank(prg.len(), addr);
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            if self.is_mmc6() {
+                read_mmc6_ram(prg_ram, self.mmc6_ram_protect, addr)
+            } else if self.prg_ram_enable {
+                read_prg_ram(prg_ram, addr)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.mmc3_cpu_write_board self.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.mmc3_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            match addr & 0xE001 {
+                0x8000 => {
+                    self.bank_select = data;
+                    if self.is_mmc6() {
+                        if (data & 0x20) != 0 {
+                            self.prg_ram_enable = true;
+                        } else {
+                            self.prg_ram_enable = false;
+                            self.mmc6_ram_protect = 0;
+                        }
+                    }
+                }
+                0x8001 => {
+                    let index = (self.bank_select & 0x07) as usize;
+                    if index < 2 {
+                        self.regs[index] = data & 0xFE;
+                    } else if index >= 6 {
+                        self.regs[index] = data & 0x3F;
+                    } else {
+                        self.regs[index] = data;
+                    }
+                }
+                0xA000 => self.mirror_horizontal = (data & 0x01) != 0,
+                0xA001 => {
+                    if self.is_mmc6() {
+                        if self.prg_ram_enable {
+                            self.mmc6_ram_protect = data >> 4;
+                        }
+                    } else {
+                        self.prg_ram_enable = (data & 0x80) != 0;
+                        self.prg_ram_write_protect = (data & 0x40) != 0;
+                    }
+                }
+                0xC000 => self.irq_latch = data,
+                0xC001 => self.restart_irq(),
+                0xE000 => {
+                    self.irq_enabled = false;
+                    self.irq_pending = false;
+                }
+                _ => self.irq_enabled = true,
+            }
+        } else if addr >= 0x6000 {
+            if self.is_mmc6() {
+                write_mmc6_ram(prg_ram, self.mmc6_ram_protect, addr, data);
+            } else if self.prg_ram_enable && !self.prg_ram_write_protect {
+                write_prg_ram(prg_ram, addr, data);
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+/*        ensures sem { result ≡ specs.mmc3_ppu_read_chr self.now chr.now chr_ram.now addr }*/
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { chr_ram.new ≡ specs.mmc3_ppu_write_chr self.now chr.now chr_ram.old addr «data» }*/
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr, data);
+    }
+}

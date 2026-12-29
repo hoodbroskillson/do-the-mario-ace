@@ -1,0 +1,359 @@
+//! iNES and NES 2.0 ROM image parser.
+//!
+//! Specifications:
+//! - https://www.nesdev.org/wiki/INES
+//! - https://www.nesdev.org/wiki/NES_2.0
+//!
+//! Every slice index and arithmetic operation is guarded before use so that no
+//! byte sequence can cause a panic or integer overflow.
+//#![dialect(Rust)]
+
+use super::{Header, Mirroring, Region, Rom, RomError, VsBoard};
+
+const HEADER_LEN: usize = 16;
+const TRAINER_LEN: usize = 512;
+const PRG_UNIT: usize = 16384;
+const CHR_UNIT: usize = 8192;
+const DEFAULT_PRG_RAM: usize = 8192;
+const DEFAULT_CHR_RAM: usize = 8192;
+
+/// Reads an iNES or NES 2.0 image: a 16-byte header, an optional 512-byte
+/// trainer, PRG ROM, and CHR ROM.
+pub fn parse(image: &[u8]) -> Result<Rom, RomError>
+/*    ensures sem { result ≡ specs.parse_rom image.now }*/
+{
+    if image.len() < HEADER_LEN {
+        return Err(RomError::HeaderTooShort);
+    }
+    if image[0] != 0x4E || image[1] != 0x45 || image[2] != 0x53 || image[3] != 0x1A {
+        return Err(RomError::NotInes);
+    }
+
+    let flags6 = image[6];
+    let flags7 = image[7];
+    let nes2 = (flags7 & 0x0C) == 0x08;
+
+    let mirroring = parse_mirroring(flags6);
+    let battery = (flags6 & 0x02) != 0;
+    let has_trainer = (flags6 & 0x04) != 0;
+    let trainer_len = if has_trainer { TRAINER_LEN } else { 0 };
+    let prg_at = HEADER_LEN + trainer_len;
+
+    let (header, prg_len, chr_len) = if nes2 {
+        match parse_nes2(image, mirroring, battery, has_trainer) {
+            Ok((h, p_len, c_len)) => {
+                // https://www.nesdev.org/wiki/INES#Variant_comparison
+                // Step 1: only treat a header as NES 2.0 when its declared
+                // ROM size fits the image; otherwise fall back to iNES so
+                // archaic headers with garbage in byte 7 still load.
+                let fits = match prg_at.checked_add(p_len) {
+                    Some(c_at) => match c_at.checked_add(c_len) {
+                        Some(end) => end <= image.len(),
+                        None => false,
+                    },
+                    None => false,
+                };
+                if fits {
+                    (h, p_len, c_len)
+                } else {
+                    parse_ines(image, mirroring, battery, has_trainer)
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        parse_ines(image, mirroring, battery, has_trainer)
+    };
+
+    if prg_len == 0 {
+        return Err(RomError::NoPrg);
+    }
+
+    let chr_at = match prg_at.checked_add(prg_len) {
+        Some(at) => at,
+        None => return Err(RomError::SizeOverflow),
+    };
+    let end = match chr_at.checked_add(chr_len) {
+        Some(at) => at,
+        None => return Err(RomError::SizeOverflow),
+    };
+    if image.len() < end {
+        return Err(RomError::Truncated);
+    }
+
+    let trainer = if has_trainer {
+        image[HEADER_LEN..prg_at].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let misc = misc_roms(image, nes2, end);
+
+    Ok(Rom {
+        header,
+        trainer,
+        prg: image[prg_at..chr_at].to_vec(),
+        chr: image[chr_at..end].to_vec(),
+        misc,
+    })
+}
+
+/// Byte 14 of a NES 2.0 header counts the miscellaneous ROMs.
+/// https://www.nesdev.org/wiki/NES_2.0#Miscellaneous_ROM_Area
+fn has_misc(image: &[u8], nes2: bool) -> bool
+/*    requires has_header { 16 ≤ length image.now }*/
+/*    ensures sem { result ≡ specs.has_misc image.now nes2 }*/
+{
+    let count = image[14] & 0x03;
+    nes2 && count != 0
+}
+
+/// They are what the file has after `end`.
+fn misc_roms(image: &[u8], nes2: bool, end: usize) -> Vec<u8>
+/*    requires has_header { 16 ≤ length image.now }*/
+/*    requires inside { end ≤ length image.now }*/
+/*    ensures sem { result ≡ specs.misc_roms image.now nes2 end }*/
+{
+    if has_misc(image, nes2) {
+        image[end..image.len()].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// What an image says about the Vs. System, if that is its console. An iNES 1.0 header has one bit
+/// for it, and only counts if nothing else wrote over its end.
+/// - https://www.nesdev.org/wiki/INES#Flags_7
+/// - https://www.nesdev.org/wiki/NES_2.0#Vs._System_Type
+/// - https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+pub fn vs_board(image: &[u8], nes2: bool) -> Option<VsBoard>
+/*    ensures sem { result ≡ specs.vs_board image.now nes2 }*/
+{
+    if image.len() < HEADER_LEN {
+        return None;
+    }
+    vs_fields(nes2, image[7], image[12], image[13], image[14], image[15])
+}
+
+/// The same, from byte 7 and the last four bytes of the header.
+fn vs_fields(nes2: bool, flags7: u8, byte12: u8, byte13: u8, byte14: u8, byte15: u8) -> Option<VsBoard>
+/*    ensures sem { result ≡ specs.vs_fields nes2 flags7 byte12 byte13 byte14 byte15 }*/
+{
+    if nes2 {
+        if flags7 & 0x03 != 1 {
+            return None;
+        }
+        let left_first = byte15 & 0x3F == 5;
+        return Some(VsBoard { ppu: byte13 & 0x0F, hardware: byte13 >> 4, left_first });
+    }
+    if flags7 & 0x0F != 1 || byte12 != 0 || byte13 != 0 || byte14 != 0 || byte15 != 0 {
+        return None;
+    }
+    Some(VsBoard { ppu: 0, hardware: 0, left_first: false })
+}
+
+fn parse_mirroring(flags6: u8) -> Mirroring
+/*    ensures sem { result ≡ specs.parse_mirroring flags6 }*/
+{
+    if (flags6 & 0x08) != 0 {
+        Mirroring::FourScreen
+    } else if (flags6 & 0x01) != 0 {
+        Mirroring::Vertical
+    } else {
+        Mirroring::Horizontal
+    }
+}
+
+/// The Vs. System has 4 KiB of RAM for nametables on its own board, whatever a header says.
+/// https://www.nesdev.org/wiki/INES_Mapper_099
+fn wired_mirroring(mapper: u16, mirroring: Mirroring) -> Mirroring
+/*    ensures sem { result ≡ specs.wired_mirroring mapper mirroring }*/
+{
+    if mapper == 99 || mapper == 186 { Mirroring::FourScreen } else { mirroring }
+}
+
+/// Parses a plain iNES 1.0 or archaic iNES header.
+///
+/// Per https://www.nesdev.org/wiki/INES#Header, bytes 7-15 are trusted only
+/// when `(flags7 & 0x0C) == 0x00` and bytes 12-15 are all zero. Otherwise old
+/// tools (such as "DiskDude!") may have stamped garbage into bytes 7-15, so
+/// they are ignored and only the lower mapper nibble in byte 6 is used.
+fn parse_ines(
+    image: &[u8],
+    mirroring: Mirroring,
+    battery: bool,
+    has_trainer: bool,
+) -> (Header, usize, usize)
+/*    requires has_header { 16 ≤ length image.now }*/
+/*    ensures sem { result ≡ specs.parse_ines_header image.now mirroring battery has_trainer }*/
+{
+    let flags6 = image[6];
+    let flags7 = image[7];
+    let clean_ines = (flags7 & 0x0C) == 0x00
+        && image[12] == 0
+        && image[13] == 0
+        && image[14] == 0
+        && image[15] == 0;
+
+    let prg_len = (image[4] as usize) * PRG_UNIT;
+    let chr_len = (image[5] as usize) * CHR_UNIT;
+
+    let (mapper, prg_ram_total, region) = if clean_ines {
+        let mapper = ((flags7 & 0xF0) | (flags6 >> 4)) as u16;
+        // Byte 8 is PRG RAM size in 8 KiB units; 0 infers 8 KiB for compatibility.
+        let prg_ram_total = if image[8] == 0 {
+            DEFAULT_PRG_RAM
+        } else {
+            (image[8] as usize) * DEFAULT_PRG_RAM
+        };
+        // Byte 9 bit 0 selects TV system: 0 = NTSC, 1 = PAL.
+        let region = if (image[9] & 0x01) != 0 {
+            Region::Pal
+        } else {
+            Region::Ntsc
+        };
+        (mapper, prg_ram_total, region)
+    } else {
+        let mapper = (flags6 >> 4) as u16;
+        (mapper, DEFAULT_PRG_RAM, Region::Ntsc)
+    };
+
+    let (prg_ram, prg_nvram) = if battery {
+        (0, prg_ram_total)
+    } else {
+        (prg_ram_total, 0)
+    };
+    let chr_ram = if chr_len == 0 { DEFAULT_CHR_RAM } else { 0 };
+
+    let header = Header {
+        mapper,
+        submapper: 0,
+        mirroring: wired_mirroring(mapper, mirroring),
+        vertical: (flags6 & 0x01) != 0,
+        battery,
+        trainer: has_trainer,
+        region,
+        prg_ram,
+        prg_nvram,
+        chr_ram,
+        chr_nvram: 0,
+        nes2: false,
+    };
+    (header, prg_len, chr_len)
+}
+
+/// Parses a NES 2.0 header (https://www.nesdev.org/wiki/NES_2.0).
+fn parse_nes2(
+    image: &[u8],
+    mirroring: Mirroring,
+    battery: bool,
+    has_trainer: bool,
+) -> Result<(Header, usize, usize), RomError>
+/*    requires has_header { 16 ≤ length image.now }*/
+/*    ensures sem { result ≡ specs.parse_nes2_header image.now mirroring battery has_trainer }*/
+{
+    let flags6 = image[6];
+    let flags7 = image[7];
+    let byte8 = image[8];
+    let byte9 = image[9];
+    let byte10 = image[10];
+    let byte11 = image[11];
+    let byte12 = image[12];
+
+    let mapper = ((flags6 >> 4) as u16)
+        | ((flags7 & 0xF0) as u16)
+        | (((byte8 & 0x0F) as u16) << 8);
+    let submapper = byte8 >> 4;
+
+    let prg_len = match nes2_rom_size(image[4], byte9 & 0x0F, PRG_UNIT) {
+        Ok(len) => len,
+        Err(err) => return Err(err),
+    };
+    let chr_len = match nes2_rom_size(image[5], byte9 >> 4, CHR_UNIT) {
+        Ok(len) => len,
+        Err(err) => return Err(err),
+    };
+
+    let prg_ram = match nes2_ram_size(byte10 & 0x0F) {
+        Ok(size) => size,
+        Err(err) => return Err(err),
+    };
+    let prg_nvram = match nes2_ram_size(byte10 >> 4) {
+        Ok(size) => size,
+        Err(err) => return Err(err),
+    };
+    let chr_ram = match nes2_ram_size(byte11 & 0x0F) {
+        Ok(size) => size,
+        Err(err) => return Err(err),
+    };
+    let chr_nvram = match nes2_ram_size(byte11 >> 4) {
+        Ok(size) => size,
+        Err(err) => return Err(err),
+    };
+
+    // Byte 12 bits 1..0: 0 = NTSC, 1 = PAL, 2 = Multi-region (default NTSC), 3 = Dendy.
+    let region = match byte12 & 0x03 {
+        1 => Region::Pal,
+        3 => Region::Dendy,
+        _ => Region::Ntsc,
+    };
+
+    let header = Header {
+        mapper,
+        submapper,
+        mirroring: wired_mirroring(mapper, mirroring),
+        vertical: (flags6 & 0x01) != 0,
+        battery,
+        trainer: has_trainer,
+        region,
+        prg_ram,
+        prg_nvram,
+        chr_ram,
+        chr_nvram,
+        nes2: true,
+    };
+    Ok((header, prg_len, chr_len))
+}
+
+/// Computes PRG or CHR ROM size in bytes from a NES 2.0 LSB/MSB pair.
+///
+/// If `msb == 0x0F`, uses exponent-multiplier notation:
+/// `2^E * (MM * 2 + 1)`, where `E = lsb >> 2` and `MM = lsb & 0x03`.
+/// https://www.nesdev.org/wiki/NES_2.0#PRG-ROM_Area
+fn nes2_rom_size(lsb: u8, msb: u8, unit: usize) -> Result<usize, RomError>
+/*    requires small_unit { unit ≤ 16384 }*/
+/*    ensures sem { result ≡ specs.nes2_rom_size lsb msb unit }*/
+{
+    if msb == 0x0F {
+        let exp = (lsb >> 2) as u32;
+        let mult = ((lsb & 0x03) as usize) * 2 + 1;
+        if exp >= 64 {
+            return Err(RomError::SizeOverflow);
+        }
+        let base: usize = 1usize << exp;
+        if base > usize::MAX / mult {
+            return Err(RomError::SizeOverflow);
+        }
+        Ok(base * mult)
+    } else {
+        let units = ((msb as usize) << 8) | (lsb as usize);
+        Ok(units * unit)
+    }
+}
+
+/// Computes a NES 2.0 RAM or NVRAM size in bytes from a 4-bit shift count.
+///
+/// Shift count 0 means absent; 1..=14 means `64 << count`; 15 is reserved.
+/// https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area
+fn nes2_ram_size(nibble: u8) -> Result<usize, RomError>
+/*    requires is_nibble { nibble < 16 }*/
+/*    ensures sem { result ≡ specs.nes2_ram_size nibble }*/
+{
+    if nibble == 0 {
+        Ok(0)
+    } else if nibble == 15 {
+        Err(RomError::InvalidRamSize)
+    } else {
+        Ok(64usize << (nibble as u32))
+    }
+}

@@ -1,0 +1,129 @@
+//! APU triangle channel ($4008-$400B).
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_Triangle
+//#![dialect(Rust)]
+
+use crate::length::LengthCounter;
+
+/// 32-step triangle waveform sequence.
+/// https://www.nesdev.org/wiki/APU_Triangle
+const TRIANGLE_TABLE: [u8; 32] = [
+    15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+];
+
+/// Triangle channel: linear counter, 11-bit timer clocked every CPU cycle,
+/// 32-step sequencer that retains its position when silenced, length counter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Triangle {
+    pub control_flag: bool,
+    pub linear_reload_value: u8,
+    pub linear_counter: u8,
+    pub linear_reload_flag: bool,
+    pub timer_period: u16,
+    pub timer_counter: u16,
+    pub step: u8,
+    pub length: LengthCounter,
+/*    pub ghost reload_bound: { linear_reload_value ≤ 127 },*/
+/*    pub ghost linear_bound: { linear_counter ≤ 127 },*/
+/*    pub ghost period_bound: { timer_period ≤ 2047 },*/
+/*    pub ghost counter_bound: { timer_counter ≤ 2047 },*/
+/*    pub ghost step_bound: { step ≤ 31 },*/
+}
+
+impl Triangle {
+    pub fn power_on() -> Triangle
+/*        ensures sem { result ≡ specs.triangle_power_on }*/
+    {
+        Triangle {
+            control_flag: false,
+            linear_reload_value: 0,
+            linear_counter: 0,
+            linear_reload_flag: false,
+            timer_period: 0,
+            timer_counter: 0,
+            step: 0,
+            length: LengthCounter::power_on(),
+        }
+    }
+
+    /// Writes register offset 0-3 ($4008-$400B). Offset 1 ($4009) is unused.
+    pub fn write(&mut self, reg: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.triangle_write self.old reg «data» }*/
+    {
+        match reg {
+            0 => {
+                let ctrl = (data & 0x80) != 0;
+                self.control_flag = ctrl;
+                self.length.set_halt(ctrl);
+                self.linear_reload_value = data & 0x7F;
+            }
+            2 => {
+                self.timer_period = (self.timer_period & 0x0700) | (data as u16);
+            }
+            3 => {
+                let high = ((data as u16) & 0x07) << 8;
+                self.timer_period = (self.timer_period & 0x00FF) | high;
+                self.length.load(data);
+                self.linear_reload_flag = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Clocks the triangle timer (called once every CPU cycle).
+    /// The sequencer advances only when both the linear counter and length
+    /// counter are non-zero; otherwise it holds its current step.
+    /// https://www.nesdev.org/wiki/APU_Triangle
+    pub fn clock_timer(&mut self)
+/*        ensures sem { self.new ≡ specs.triangle_clock_timer self.old }*/
+    {
+        if self.timer_counter == 0 {
+            self.timer_counter = self.timer_period;
+            if self.linear_counter > 0 && self.length.is_active() {
+                self.step = self.step.wrapping_add(1) & 0x1F;
+            }
+        } else {
+            self.timer_counter = self.timer_counter.wrapping_sub(1);
+        }
+    }
+
+    /// Quarter-frame clock (linear counter).
+    /// https://www.nesdev.org/wiki/APU_Triangle
+    pub fn clock_quarter_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.triangle_clock_quarter_frame self.old }*/
+    {
+        if self.linear_reload_flag {
+            self.linear_counter = self.linear_reload_value;
+        } else if self.linear_counter > 0 {
+            self.linear_counter = self.linear_counter.wrapping_sub(1);
+        }
+        if !self.control_flag {
+            self.linear_reload_flag = false;
+        }
+    }
+
+    /// Half-frame clock (length counter).
+    pub fn clock_half_frame(&mut self)
+/*        ensures sem { self.new ≡ specs.triangle_clock_half_frame self.old }*/
+    {
+        self.length.clock();
+    }
+
+    /// Current DAC input level (0-15). When silenced, the sequencer holds its
+    /// last position so its current value continues to be fed to the DAC.
+    /// https://www.nesdev.org/wiki/APU_Triangle
+    pub fn output(&self) -> u8
+/*        ensures { result ≤ 15 }*/
+/*        ensures sem { result ≡ specs.triangle_output self.now }*/
+    {
+        TRIANGLE_TABLE[(self.step & 0x1F) as usize]
+    }
+
+    /// The level in step `step` of the sequence, which begins again after 32.
+    pub fn output_at(step: u32) -> u8
+/*        ensures sem { result ≡ specs.triangle_at step }*/
+    {
+        TRIANGLE_TABLE[(step & 0x1F) as usize]
+    }
+}

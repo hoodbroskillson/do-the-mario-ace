@@ -1,0 +1,4277 @@
+//! Canonical little-endian serialization for the cartridge state.
+//!
+//! The immutable ROM image (`rom`) is omitted from both `save` and `key`.
+//! Every mutable field of `Cart` affects future execution, so `key` emits the
+//! exact same bytes as `save`.
+//#![dialect(Rust)]
+
+use crate::board::action53::Action53;
+use crate::board::axrom::Axrom;
+use crate::board::bnrom::Bnrom;
+use crate::board::camerica::Camerica;
+use crate::board::cnrom::Cnrom;
+use crate::board::colordreams::ColorDreams;
+use crate::board::cprom::Cprom;
+use crate::board::exp::Exp;
+use crate::board::exp_latch::{ExpLatch, ExpLatchKind};
+use crate::board::exp_mmc3::{ExpMmc3, ExpMmc3Kind};
+use crate::board::exp_regs::{ExpRegs, ExpRegsKind};
+use crate::board::exp_mmc1::{ExpMmc1, ExpMmc1Kind};
+use crate::board::exp_vrc::{ExpVrc, ExpVrcKind};
+use crate::board::exp_lone::{ExpLone, ExpLoneKind};
+use crate::board::exp_host::{ExpHost, ExpHostKind};
+use crate::board::exp_onebus::{ExpOneBus, ExpOneBusKind};
+use crate::board::guise::{Chip, Guise, Guised};
+use crate::board::fds::Fds;
+use crate::board::fds_drive::{FdsDrive, FdsLink};
+use crate::board::fds_sound::{FdsEnvelope, FdsSound};
+use crate::board::fme7::Fme7;
+use crate::board::gxrom::Gxrom;
+use crate::board::irem78::Irem78;
+use crate::board::latch::{Latch, LatchKind};
+use crate::board::mmc1::Mmc1;
+use crate::board::fcg::{Fcg, FcgKind};
+use crate::board::ntbank::{Ntbank, NtbankKind};
+use crate::board::paged::{Paged, PagedKind};
+use crate::board::mmc24::Mmc24;
+use crate::board::mmc3::{Mmc3, Mmc3Revision};
+use crate::board::disk::{Disk, DiskKind};
+use crate::board::event::Event;
+use crate::board::menu::{Menu, MenuKind};
+use crate::board::mmc3multi::{Mmc3Multi, Mmc3MultiKind};
+use crate::board::mmc3port::{Mmc3Port, Mmc3PortKind};
+use crate::board::mmc3clone::{Mmc3Clone, Mmc3CloneKind};
+use crate::board::mmc3ext::{Mmc3Ext, Mmc3ExtKind};
+use crate::board::counted::{Counted, CountedKind};
+use crate::board::autochr::{AutoChr, AutoChrKind};
+use crate::board::mmc1multi::{Mmc1Multi, Mmc1MultiKind};
+use crate::board::lone::{Lone, LoneKind};
+use crate::board::multichip::{MultiChip, MultiChipKind};
+use crate::board::mmc3vram::{Mmc3Vram, Mmc3VramKind};
+use crate::board::mmc3chip::{Mmc3Chip, Mmc3ChipKind};
+use crate::board::vrc5::Vrc5;
+use crate::board::tilebank::{Queue, Tilebank, TilebankKind};
+use crate::board::pic::Pic;
+use crate::board::copier::{Copier, CopierKind};
+use crate::board::coolgirl::CoolGirl;
+use crate::board::ramcart::RamCart;
+use crate::board::jy::{Jy, JyKind};
+use crate::board::jy_units::{JyCalc, JyIrq};
+use crate::board::mmc3x::{Mmc3x, Mmc3xKind};
+use crate::board::mmc5::Mmc5;
+use crate::board::multi::{Multi, MultiKind};
+use crate::board::outer::{Outer, OuterKind};
+use crate::board::nina001::Nina001;
+use crate::board::txsrom::Txsrom;
+use crate::board::unrom180::Unrom180;
+use crate::board::uxrom::Uxrom;
+use crate::board::vrc24::{Vrc24, Vrc24Variant};
+use crate::board::vrcclone::{VrcClone, VrcCloneKind};
+use crate::{Board, Cart, CartError, Rom};
+
+/// Why a saved cartridge section was rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CartStateError {
+    Truncated,
+    InvalidBool(u8),
+    InvalidEnumTag(u8),
+    InvalidValue,
+    MapperMismatch,
+    LengthMismatch,
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_bool v }*/
+{
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u16 v }*/
+{
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u32 v }*/
+{
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cart_get_u8 «data».now pos.old pos.new result }*/
+{
+    if *pos >= data.len() {
+        return Err(CartStateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cart_get_bool «data».now pos.old pos.new result }*/
+{
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(CartStateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cart_get_u16 «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 2 {
+        return Err(CartStateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn get_bytes8(data: &[u8], pos: &mut usize) -> Result<[u8; 8], CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_fixed_bytes 8) «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 8 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        out[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 8;
+    Ok(out)
+}
+
+fn get_bytes12(data: &[u8], pos: &mut usize) -> Result<[u8; 12], CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_fixed_bytes 12) «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 12 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut out = [0u8; 12];
+    let mut i = 0;
+    while i < 12 {
+        out[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 12;
+    Ok(out)
+}
+
+fn get_u32(data: &[u8], pos: &mut usize) -> Result<u32, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cart_get_u32 «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 4 {
+        return Err(CartStateError::Truncated);
+    }
+    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn get_ram(data: &[u8], pos: &mut usize, expected_len: usize) -> Result<Vec<u8>, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_ram expected_len) «data».now pos.old pos.new result }*/
+{
+    let saved_len = get_u32(data, pos)? as usize;
+    if saved_len != expected_len {
+        return Err(CartStateError::LengthMismatch);
+    }
+    if data.len() - *pos < saved_len {
+        return Err(CartStateError::Truncated);
+    }
+    let out = data[*pos..*pos + saved_len].to_vec();
+    *pos += saved_len;
+    Ok(out)
+}
+
+fn save_mmc3(b: &Mmc3, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3 b.now }*/
+{
+    out.push(b.bank_select);
+    out.extend_from_slice(&b.regs);
+    put_bool(out, b.mirror_horizontal);
+    put_bool(out, b.prg_ram_enable);
+    put_bool(out, b.prg_ram_write_protect);
+    out.push(b.irq_latch);
+    out.push(b.irq_counter);
+    put_bool(out, b.irq_reload);
+    put_bool(out, b.irq_reload_held);
+    put_bool(out, b.irq_enabled);
+    put_bool(out, b.irq_pending);
+    out.push(match b.revision {
+        Mmc3Revision::SharpB => 0,
+        Mmc3Revision::Alt => 1,
+        Mmc3Revision::Mmc6 => 2,
+        Mmc3Revision::McAcc => 3,
+        Mmc3Revision::NecA => 4,
+        Mmc3Revision::NecB => 5,
+    });
+    put_bool(out, b.a12_last);
+    out.push(b.a12_low_cycles);
+    out.push(b.mmc6_ram_protect);
+}
+
+fn put_vrc24_variant(out: &mut Vec<u8>, v: Vrc24Variant)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_vrc24_variant v }*/
+{
+    out.push(match v {
+        Vrc24Variant::Vrc2a => 0,
+        Vrc24Variant::Vrc2b => 1,
+        Vrc24Variant::Vrc2c => 2,
+        Vrc24Variant::Vrc4a => 3,
+        Vrc24Variant::Vrc4b => 4,
+        Vrc24Variant::Vrc4c => 5,
+        Vrc24Variant::Vrc4d => 6,
+        Vrc24Variant::Vrc4e => 7,
+        Vrc24Variant::Vrc4f => 8,
+        Vrc24Variant::M21Compat => 9,
+        Vrc24Variant::M23Compat => 10,
+        Vrc24Variant::M25Compat => 11,
+    });
+}
+
+fn save_vrc24(b: &Vrc24, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_vrc24 b.now }*/
+{
+    put_vrc24_variant(out, b.variant);
+    out.push(b.prg_bank0);
+    out.push(b.prg_bank1);
+    put_bool(out, b.prg_swap);
+    put_bool(out, b.prg_ram_enable);
+    out.extend_from_slice(&b.chr_lo);
+    out.extend_from_slice(&b.chr_hi);
+    out.push(b.mirroring);
+    out.push(b.microwire_latch);
+    out.push(b.irq_latch);
+    out.push(b.irq_counter);
+    put_u16(out, b.irq_prescaler);
+    put_bool(out, b.irq_mode_cycle);
+    put_bool(out, b.irq_enabled);
+    put_bool(out, b.irq_enable_after_ack);
+    put_bool(out, b.irq_pending);
+}
+
+fn save_fme7(b: &Fme7, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fme7 b.now }*/
+{
+    out.push(b.command);
+    out.extend_from_slice(&b.chr_banks);
+    out.push(b.prg0_ctrl);
+    out.push(b.prg_bank1);
+    out.push(b.prg_bank2);
+    out.push(b.prg_bank3);
+    out.push(b.mirroring);
+    put_bool(out, b.irq_enable);
+    put_bool(out, b.irq_counter_enable);
+    put_u16(out, b.irq_counter);
+    put_bool(out, b.irq_pending);
+}
+
+fn save_mmc24(b: &Mmc24, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc24 b.now }*/
+{
+    put_bool(out, b.is_mmc4);
+    out.push(b.prg_bank);
+    out.push(b.chr0_fd);
+    out.push(b.chr0_fe);
+    out.push(b.chr1_fd);
+    out.push(b.chr1_fe);
+    put_bool(out, b.latch0_fe);
+    put_bool(out, b.latch1_fe);
+    put_bool(out, b.mirror_horizontal);
+}
+
+fn save_action53(b: &Action53, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_action53 b.now }*/
+{
+    out.push(b.sel);
+    out.push(b.chr_bank);
+    out.push(b.inner_bank);
+    out.push(b.mode);
+    out.push(b.outer_bank);
+}
+
+fn save_irem78(b: &Irem78, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_irem78 b.now }*/
+{
+    out.push(b.prg_bank);
+    out.push(b.chr_bank);
+    put_bool(out, b.mirror_bit);
+    put_bool(out, b.hv_mirroring);
+    put_bool(out, b.bus_conflicts);
+}
+
+fn save_unrom180(b: &Unrom180, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_unrom180 b.now }*/
+{
+    out.push(b.prg_bank);
+    put_bool(out, b.bus_conflicts);
+}
+
+fn latch_kind_tag(kind: LatchKind) -> u8
+/*    ensures codec { result ≡ specs.latch_kind_tag kind }*/
+{
+    match kind {
+        LatchKind::M38 => 0,
+        LatchKind::M70 => 1,
+        LatchKind::M72 => 2,
+        LatchKind::M79 => 3,
+        LatchKind::M86 => 4,
+        LatchKind::M87 => 5,
+        LatchKind::M89 => 6,
+        LatchKind::M92 => 7,
+        LatchKind::M93 => 8,
+        LatchKind::M94 => 9,
+        LatchKind::M97 => 10,
+        LatchKind::M101 => 11,
+        LatchKind::M107 => 12,
+        LatchKind::M113 => 13,
+        LatchKind::M133 => 14,
+        LatchKind::M140 => 15,
+        LatchKind::M144 => 16,
+        LatchKind::M145 => 17,
+        LatchKind::M148 => 18,
+        LatchKind::M149 => 19,
+        LatchKind::M152 => 20,
+        LatchKind::M184 => 21,
+        LatchKind::M232 => 22,
+        LatchKind::M232Aladdin => 23,
+        LatchKind::M240 => 24,
+        LatchKind::M241 => 25,
+        LatchKind::M185 => 26,
+        LatchKind::M185Is0 => 27,
+        LatchKind::M185Is1 => 28,
+        LatchKind::M185Is2 => 29,
+        LatchKind::M185Is3 => 30,
+        LatchKind::M77 => 31,
+        LatchKind::M96 => 32,
+    }
+}
+
+fn save_latch(b: &Latch, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_latch b.now }*/
+{
+    out.push(latch_kind_tag(b.kind));
+    out.push(b.reg);
+    out.push(b.aux);
+}
+
+fn paged_kind_tag(kind: PagedKind) -> u8
+/*    ensures codec { result ≡ specs.paged_kind_tag kind }*/
+{
+    match kind {
+        PagedKind::M206 => 0,
+        PagedKind::M206Fixed => 1,
+        PagedKind::M88 => 2,
+        PagedKind::M95 => 3,
+        PagedKind::M76 => 4,
+        PagedKind::M154 => 5,
+        PagedKind::N175 => 6,
+        PagedKind::N340 => 7,
+        PagedKind::M18 => 8,
+        PagedKind::M150 => 9,
+        PagedKind::M243 => 10,
+        PagedKind::M137 => 11,
+        PagedKind::M138 => 12,
+        PagedKind::M139 => 13,
+        PagedKind::M141 => 14,
+        PagedKind::M36 => 15,
+        PagedKind::M132 => 16,
+        PagedKind::M173 => 17,
+        PagedKind::M136 => 18,
+        PagedKind::M147 => 19,
+        PagedKind::M172 => 20,
+        PagedKind::M32 => 21,
+        PagedKind::M32Single => 22,
+        PagedKind::M65 => 23,
+        PagedKind::M33 => 24,
+        PagedKind::M48 => 25,
+        PagedKind::M75 => 26,
+        PagedKind::M73 => 27,
+        PagedKind::M67 => 28,
+        PagedKind::M112 => 29,
+        PagedKind::M156 => 30,
+        PagedKind::M190 => 31,
+        PagedKind::M193 => 32,
+        PagedKind::M246 => 33,
+        PagedKind::M80 => 34,
+        PagedKind::M207 => 35,
+        PagedKind::M82 => 36,
+        PagedKind::M552 => 37,
+        PagedKind::M64 => 38,
+        PagedKind::M158 => 39,
+        PagedKind::M365 => 40,
+        PagedKind::Vs126 => 41,
+        PagedKind::Vs127 => 42,
+        PagedKind::VsXevious => 43,
+    }
+}
+
+fn save_paged(b: &Paged, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_paged b.now }*/
+{
+    out.push(paged_kind_tag(b.kind));
+    out.push(b.sel);
+    out.push(b.mode);
+    out.extend_from_slice(&b.regs);
+    out.push(b.irq_ctl);
+    put_u16(out, b.irq_count);
+    put_u16(out, b.irq_latch);
+    put_bool(out, b.irq_pending);
+    put_bool(out, b.a12_last);
+}
+
+fn ntbank_kind_tag(kind: NtbankKind) -> u8
+/*    ensures codec { result ≡ specs.ntbank_kind_tag kind }*/
+{
+    match kind {
+        NtbankKind::N163 => 0,
+        NtbankKind::Vrc6a => 1,
+        NtbankKind::Vrc6b => 2,
+        NtbankKind::Vrc7 => 3,
+        NtbankKind::Vrc7a => 4,
+        NtbankKind::Vrc7b => 5,
+        NtbankKind::Sunsoft4 => 6,
+        NtbankKind::Sunsoft4Dual => 7,
+        NtbankKind::Unrom512 => 8,
+        NtbankKind::Gtrom => 9,
+        NtbankKind::M218 => 10,
+        NtbankKind::M417 => 11,
+        NtbankKind::M417Long => 12,
+        NtbankKind::M326 => 13,
+        NtbankKind::M330 => 14,
+    }
+}
+
+fn save_ntbank(b: &Ntbank, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_ntbank b.now }*/
+{
+    out.push(ntbank_kind_tag(b.kind));
+    out.push(b.mode);
+    out.extend_from_slice(&b.regs);
+    out.push(b.irq_ctl);
+    put_u16(out, b.irq_count);
+    put_u16(out, b.irq_scaler);
+    out.push(b.irq_latch);
+    put_bool(out, b.irq_pending);
+}
+
+fn fcg_kind_tag(kind: FcgKind) -> u8
+/*    ensures codec { result ≡ specs.fcg_kind_tag kind }*/
+{
+    match kind {
+        FcgKind::AnyFcg => 0,
+        FcgKind::AnyFcgSaving => 1,
+        FcgKind::Fcg12 => 2,
+        FcgKind::Lz => 3,
+        FcgKind::LzSaving => 4,
+        FcgKind::LzSmall => 5,
+        FcgKind::Jump2 => 6,
+        FcgKind::Datach => 7,
+        FcgKind::DatachTwo => 8,
+        FcgKind::M636 => 9,
+    }
+}
+
+fn save_fcg(b: &Fcg, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fcg b.now }*/
+{
+    out.push(fcg_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_u16(out, b.irq_count);
+    put_u16(out, b.irq_latch);
+    put_bool(out, b.irq_pending);
+}
+
+fn mmc3multi_kind_tag(kind: Mmc3MultiKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3multi_kind_tag kind }*/
+{
+    match kind {
+        Mmc3MultiKind::M126 => 0,
+        Mmc3MultiKind::M134 => 1,
+        Mmc3MultiKind::M267 => 2,
+        Mmc3MultiKind::M287 => 3,
+        Mmc3MultiKind::M291 => 4,
+        Mmc3MultiKind::M315 => 5,
+        Mmc3MultiKind::M322 => 6,
+        Mmc3MultiKind::M327 => 7,
+        Mmc3MultiKind::M334 => 8,
+        Mmc3MultiKind::M339 => 9,
+        Mmc3MultiKind::M344 => 10,
+        Mmc3MultiKind::M345 => 11,
+        Mmc3MultiKind::M348 => 12,
+        Mmc3MultiKind::M361 => 13,
+        Mmc3MultiKind::M364 => 14,
+        Mmc3MultiKind::M366 => 15,
+        Mmc3MultiKind::M372 => 16,
+        Mmc3MultiKind::M373 => 17,
+        Mmc3MultiKind::M376 => 18,
+        Mmc3MultiKind::M391 => 19,
+        Mmc3MultiKind::M393 => 20,
+        Mmc3MultiKind::M395 => 21,
+        Mmc3MultiKind::M401 => 22,
+        Mmc3MultiKind::M412 => 23,
+        Mmc3MultiKind::M422 => 24,
+        Mmc3MultiKind::M430 => 25,
+        Mmc3MultiKind::M432 => 26,
+        Mmc3MultiKind::M441 => 27,
+        Mmc3MultiKind::M443 => 28,
+        Mmc3MultiKind::M444 => 29,
+        Mmc3MultiKind::M457 => 30,
+        Mmc3MultiKind::M458 => 31,
+        Mmc3MultiKind::M460 => 32,
+        Mmc3MultiKind::M534 => 33,
+        Mmc3MultiKind::M321 => 34,
+        Mmc3MultiKind::M392 => 35,
+        Mmc3MultiKind::M259 => 36,
+        Mmc3MultiKind::M377 => 37,
+        Mmc3MultiKind::M420 => 38,
+    }
+}
+
+fn save_mmc3multi(b: &Mmc3Multi, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3multi b.now }*/
+{
+    out.push(mmc3multi_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn mmc3port_kind_tag(kind: Mmc3PortKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3port_kind_tag kind }*/
+{
+    match kind {
+        Mmc3PortKind::M260 => 0,
+        Mmc3PortKind::M313 => 1,
+        Mmc3PortKind::M333 => 2,
+        Mmc3PortKind::M353 => 3,
+        Mmc3PortKind::M370 => 4,
+        Mmc3PortKind::M383 => 5,
+        Mmc3PortKind::M411 => 6,
+        Mmc3PortKind::M445 => 7,
+        Mmc3PortKind::M455 => 8,
+        Mmc3PortKind::M456 => 9,
+        Mmc3PortKind::M467 => 10,
+        Mmc3PortKind::M516 => 11,
+        Mmc3PortKind::M545 => 12,
+    }
+}
+
+fn save_mmc3port(b: &Mmc3Port, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3port b.now }*/
+{
+    out.push(mmc3port_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.push(b.place);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn mmc3clone_kind_tag(kind: Mmc3CloneKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3clone_kind_tag kind }*/
+{
+    match kind {
+        Mmc3CloneKind::M12 => 0,
+        Mmc3CloneKind::M121 => 1,
+        Mmc3CloneKind::M165 => 2,
+        Mmc3CloneKind::M195 => 3,
+        Mmc3CloneKind::M198 => 4,
+        Mmc3CloneKind::M199 => 5,
+        Mmc3CloneKind::M208 => 6,
+        Mmc3CloneKind::M215 => 7,
+        Mmc3CloneKind::M219 => 8,
+        Mmc3CloneKind::M263 => 9,
+        Mmc3CloneKind::M325 => 10,
+        Mmc3CloneKind::M513 => 11,
+        Mmc3CloneKind::M369 => 12,
+        Mmc3CloneKind::M399 => 13,
+        Mmc3CloneKind::M249 => 14,
+        Mmc3CloneKind::T9552 => 15,
+        Mmc3CloneKind::M238 => 16,
+        Mmc3CloneKind::M258 => 17,
+    }
+}
+
+fn jy_kind_tag(kind: JyKind) -> u8
+/*    ensures codec { result ≡ specs.jy_kind_tag kind }*/
+{
+    match kind {
+        JyKind::M209 => 0,
+        JyKind::M90 => 1,
+        JyKind::M281 => 2,
+        JyKind::M282 => 3,
+        JyKind::M295 => 4,
+        JyKind::M358 => 5,
+        JyKind::M386 => 6,
+        JyKind::M387 => 7,
+        JyKind::M388 => 8,
+        JyKind::M397 => 9,
+        JyKind::M421 => 10,
+        JyKind::M394 => 11,
+        JyKind::M394Split => 12,
+    }
+}
+
+fn save_jy_timer(t: &JyIrq, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_jy_timer t.now }*/
+{
+    put_bool(out, t.enabled);
+    out.push(t.mode);
+    out.push(t.prescaler);
+    out.push(t.counter);
+    out.push(t.flip);
+    put_bool(out, t.pending);
+    put_bool(out, t.a12);
+}
+
+fn save_jy_calc(c: &JyCalc, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_jy_calc c.now }*/
+{
+    out.push(c.factor);
+    put_u16(out, c.moved);
+    out.push(c.rest);
+    put_u16(out, c.product);
+    out.push(c.sum);
+    out.push(c.test);
+}
+
+fn save_jy(b: &Jy, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_jy b.now }*/
+{
+    out.push(jy_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.extend_from_slice(&b.high);
+    out.push(b.latches);
+    save_jy_timer(&b.timer, out);
+    save_jy_calc(&b.calc, out);
+    out.push(b.mode);
+    out.push(b.outer);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn vrcclone_kind_tag(kind: VrcCloneKind) -> u8
+/*    ensures codec { result ≡ specs.vrcclone_kind_tag kind }*/
+{
+    match kind {
+        VrcCloneKind::M183 => 0,
+        VrcCloneKind::M252 => 1,
+        VrcCloneKind::M253 => 2,
+        VrcCloneKind::M266 => 3,
+        VrcCloneKind::M298 => 4,
+        VrcCloneKind::M308 => 5,
+        VrcCloneKind::M384 => 6,
+        VrcCloneKind::M398 => 7,
+        VrcCloneKind::M447 => 8,
+        VrcCloneKind::M448 => 9,
+        VrcCloneKind::M450 => 10,
+        VrcCloneKind::M520 => 11,
+        VrcCloneKind::M525 => 12,
+        VrcCloneKind::M528 => 13,
+        VrcCloneKind::M542 => 14,
+        VrcCloneKind::M544 => 15,
+        VrcCloneKind::M362 => 16,
+        VrcCloneKind::M529 => 17,
+        VrcCloneKind::M272 => 18,
+        VrcCloneKind::M273 => 19,
+        VrcCloneKind::M524 => 20,
+        VrcCloneKind::M527 => 21,
+        VrcCloneKind::M530 => 22,
+        VrcCloneKind::M222 => 23,
+    }
+}
+
+fn save_vrcclone(b: &VrcClone, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_vrcclone b.now }*/
+{
+    out.push(vrcclone_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.push(b.place);
+    put_u16(out, b.count);
+    save_vrc24(&b.vrc, out);
+}
+
+fn save_mmc3clone(b: &Mmc3Clone, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3clone b.now }*/
+{
+    out.push(mmc3clone_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.push(b.place);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn mmc3ext_kind_tag(kind: Mmc3ExtKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3ext_kind_tag kind }*/
+{
+    match kind {
+        Mmc3ExtKind::M176 => 0,
+        Mmc3ExtKind::M268 => 1,
+        Mmc3ExtKind::M523 => 2,
+    }
+}
+
+fn save_mmc3ext(b: &Mmc3Ext, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3ext b.now }*/
+{
+    out.push(mmc3ext_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.extend_from_slice(&b.banks);
+    out.push(b.place);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn counted_kind_tag(kind: CountedKind) -> u8
+/*    ensures codec { result ≡ specs.counted_kind_tag kind }*/
+{
+    match kind {
+        CountedKind::M83 => 0,
+        CountedKind::M91 => 1,
+        CountedKind::M117 => 2,
+        CountedKind::M168 => 3,
+        CountedKind::M264 => 4,
+        CountedKind::M359 => 5,
+        CountedKind::M471 => 6,
+        CountedKind::M526 => 7,
+        CountedKind::M540 => 8,
+        CountedKind::M104 => 9,
+        CountedKind::M328 => 10,
+    }
+}
+
+fn save_counted(b: &Counted, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_counted b.now }*/
+{
+    out.push(counted_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.extend_from_slice(&b.banks);
+    put_u16(out, b.count);
+    out.push(b.step);
+    put_bool(out, b.on);
+    put_bool(out, b.line);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn autochr_kind_tag(kind: AutoChrKind) -> u8
+/*    ensures codec { result ≡ specs.autochr_kind_tag kind }*/
+{
+    match kind {
+        AutoChrKind::M162 => 0,
+        AutoChrKind::M163 => 1,
+        AutoChrKind::M164 => 2,
+        AutoChrKind::M497 => 3,
+        AutoChrKind::M514 => 4,
+        AutoChrKind::M518 => 5,
+        AutoChrKind::M558 => 6,
+        AutoChrKind::M257 => 7,
+        AutoChrKind::M371 => 8,
+    }
+}
+
+fn save_autochr(b: &AutoChr, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_autochr b.now }*/
+{
+    out.push(autochr_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    out.push(b.seen);
+    put_bool(out, b.high);
+}
+
+fn mmc1multi_kind_tag(kind: Mmc1MultiKind) -> u8
+/*    ensures codec { result ≡ specs.mmc1multi_kind_tag kind }*/
+{
+    match kind {
+        Mmc1MultiKind::M1Fixed => 0,
+        Mmc1MultiKind::M1Wired => 1,
+        Mmc1MultiKind::M297 => 2,
+        Mmc1MultiKind::M323 => 3,
+        Mmc1MultiKind::M374 => 4,
+        Mmc1MultiKind::M404 => 5,
+        Mmc1MultiKind::M461 => 6,
+        Mmc1MultiKind::M543 => 7,
+        Mmc1MultiKind::M550 => 8,
+    }
+}
+
+fn save_mmc1multi(b: &Mmc1Multi, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc1multi b.now }*/
+{
+    out.push(mmc1multi_kind_tag(b.kind));
+    out.push(b.outer);
+    out.push(b.latch);
+    out.push(b.step);
+    put_bool(out, b.horizontal);
+    save_mmc1(&b.mmc1, out);
+}
+
+fn lone_kind_tag(kind: LoneKind) -> u8
+/*    ensures codec { result ≡ specs.lone_kind_tag kind }*/
+{
+    match kind {
+        LoneKind::M55 => 0,
+        LoneKind::M233 => 1,
+        LoneKind::M283 => 2,
+        LoneKind::M331 => 3,
+        LoneKind::M354 => 4,
+        LoneKind::M354Wide => 5,
+        LoneKind::M360 => 6,
+        LoneKind::M400 => 7,
+        LoneKind::M452 => 8,
+        LoneKind::M551 => 9,
+        LoneKind::M553 => 10,
+        LoneKind::M352 => 11,
+        LoneKind::M433 => 12,
+        LoneKind::M51 => 13,
+        LoneKind::M51Pal => 14,
+        LoneKind::M474 => 15,
+        LoneKind::M474Short => 16,
+        LoneKind::M418 => 17,
+        LoneKind::M216 => 18,
+        LoneKind::M244 => 19,
+        LoneKind::M329 => 20,
+        LoneKind::M515 => 21,
+        LoneKind::M517 => 22,
+        LoneKind::M53 => 23,
+        LoneKind::M170 => 24,
+        LoneKind::M175 => 25,
+        LoneKind::M204 => 26,
+        LoneKind::M428 => 27,
+        LoneKind::M500 => 28,
+        LoneKind::M501 => 29,
+        LoneKind::M502 => 30,
+        LoneKind::M99 => 31,
+    }
+}
+
+fn save_lone(b: &Lone, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_lone b.now }*/
+{
+    out.push(lone_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_bool(out, b.a12);
+}
+
+fn multichip_kind_tag(kind: MultiChipKind) -> u8
+/*    ensures codec { result ≡ specs.multichip_kind_tag kind }*/
+{
+    match kind {
+        MultiChipKind::M14 => 0,
+        MultiChipKind::M116 => 1,
+        MultiChipKind::M351 => 2,
+        MultiChipKind::M556 => 3,
+    }
+}
+
+fn save_multichip(b: &MultiChip, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_multichip b.now }*/
+{
+    out.push(multichip_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    save_mmc1(&b.mmc1, out);
+    save_mmc3(&b.mmc3, out);
+    save_vrc24(&b.vrc, out);
+}
+
+fn mmc3vram_kind_tag(kind: Mmc3VramKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3vram_kind_tag kind }*/
+{
+    match kind {
+        Mmc3VramKind::M269 => 0,
+        Mmc3VramKind::M356 => 1,
+        Mmc3VramKind::M512 => 2,
+        Mmc3VramKind::M555 => 3,
+    }
+}
+
+fn save_mmc3vram(b: &Mmc3Vram, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3vram b.now }*/
+{
+    out.push(mmc3vram_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn mmc3chip_kind_tag(kind: Mmc3ChipKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3chip_kind_tag kind }*/
+{
+    match kind {
+        Mmc3ChipKind::M406 => 0,
+        Mmc3ChipKind::M406Swapped => 1,
+        Mmc3ChipKind::M451 => 2,
+        Mmc3ChipKind::M594 => 3,
+        Mmc3ChipKind::M292 => 4,
+    }
+}
+
+fn save_mmc3chip(b: &Mmc3Chip, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3chip b.now }*/
+{
+    out.push(mmc3chip_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_u32(out, b.timer);
+    put_u16(out, b.count);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn save_vrc5(b: &Vrc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_vrc5 b.now }*/
+{
+    out.extend_from_slice(&b.regs);
+    put_u16(out, b.irq_count);
+    put_bool(out, b.irq_on);
+    put_bool(out, b.irq_pending);
+    out.push(b.phase);
+    put_u16(out, b.last);
+    out.push(b.bank);
+}
+
+fn tilebank_kind_tag(kind: TilebankKind) -> u8
+/*    ensures codec { result ≡ specs.tilebank_kind_tag kind }*/
+{
+    match kind {
+        TilebankKind::M284 => 0,
+        TilebankKind::M495 => 1,
+        TilebankKind::M560 => 2,
+        TilebankKind::M560Subor => 3,
+    }
+}
+
+fn save_tilebank(b: &Tilebank, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_tilebank b.now }*/
+{
+    out.push(tilebank_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_bool(out, b.low_fd);
+    put_bool(out, b.high_fd);
+    out.push(b.latch);
+    out.push(b.bus);
+    put_u16(out, b.last);
+    put_u16(out, b.irq_count);
+    put_bool(out, b.irq_on);
+    put_bool(out, b.irq_pending);
+    put_u16(out, b.first.fill);
+    put_u16(out, b.first.left);
+    put_u16(out, b.second.fill);
+    put_u16(out, b.second.left);
+}
+
+fn save_pic(b: &Pic, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_pic b.now }*/
+{
+    out.extend_from_slice(&b.low);
+    out.extend_from_slice(&b.high);
+    out.push(b.w);
+    put_u16(out, b.pc);
+    put_u16(out, b.newer);
+    put_u16(out, b.older);
+    out.push(b.tris_a);
+    out.push(b.tris_b);
+    put_u16(out, b.bus);
+    put_u16(out, b.seen);
+    out.push(b.phase);
+    put_bool(out, b.idle);
+}
+
+fn copier_kind_tag(kind: CopierKind) -> u8
+/*    ensures codec { result ≡ specs.copier_kind_tag kind }*/
+{
+    match kind {
+        CopierKind::Magic => 0,
+        CopierKind::Magic4m => 1,
+        CopierKind::Super => 2,
+        CopierKind::Bung => 3,
+        CopierKind::Venus => 4,
+    }
+}
+
+fn save_copier_banks(b: &Copier, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_copier_banks b.now }*/
+{
+    out.push(copier_kind_tag(b.kind));
+    out.push(b.mode);
+    out.push(b.wide);
+    out.push(b.latch);
+    out.push(b.chr8);
+    out.push(b.setup);
+    out.extend_from_slice(&b.prg);
+    out.extend_from_slice(&b.chr);
+}
+
+fn save_copier_irqs(b: &Copier, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_copier_irqs b.now }*/
+{
+    put_u16(out, b.count);
+    put_u16(out, b.target);
+    put_bool(out, b.irq_on);
+    put_bool(out, b.irq_pending);
+    put_bool(out, b.line);
+    out.push(b.page);
+    put_bool(out, b.low_fe);
+    put_bool(out, b.high_fe);
+    put_bool(out, b.fds_on);
+    put_bool(out, b.fds_pending);
+    put_u16(out, b.fds_count);
+    put_u16(out, b.start);
+    out.push(b.boot);
+}
+
+fn save_copier(b: &Copier, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_copier b.now }*/
+{
+    save_copier_banks(b, out);
+    save_copier_irqs(b, out);
+}
+
+fn save_coolgirl(b: &CoolGirl, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_coolgirl b.now }*/
+{
+    out.extend_from_slice(&b.regs);
+    out.extend_from_slice(&b.irqs);
+    out.extend_from_slice(&b.lines);
+}
+
+fn save_ramcart(b: &RamCart, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_ramcart b.now }*/
+{
+    match b {
+        RamCart::Copier(b) => { out.push(0); save_copier(b, out); }
+        RamCart::CoolGirl(b) => { out.push(1); save_coolgirl(b, out); }
+    }
+}
+
+fn save_fds_envelope(b: &FdsEnvelope, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fds_envelope b.now }*/
+{
+    out.push(b.control);
+    put_u16(out, b.part);
+    out.push(b.step);
+    out.push(b.gain);
+}
+
+fn save_fds_sound_state(b: &FdsSound, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fds_sound_state b.now }*/
+{
+    out.push(b.low);
+    out.push(b.high);
+    out.push(b.bend_low);
+    out.push(b.bend_high);
+    out.push(b.master);
+    out.push(b.speed);
+    out.push(b.loud);
+    out.push(b.sample);
+    out.push(b.counter);
+    out.push(b.cycle);
+    put_u32(out, b.wave_at);
+    put_u32(out, b.table_at);
+    save_fds_envelope(&b.volume, out);
+    save_fds_envelope(&b.bend, out);
+}
+
+fn save_fds_link(b: &FdsLink, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fds_link b.now }*/
+{
+    out.push(b.out);
+    out.push(b.got);
+    put_bool(out, b.flag);
+    out.push(b.shifter);
+    out.push(b.bits);
+    put_bool(out, b.marked);
+    put_bool(out, b.sends_crc);
+    put_u16(out, b.crc);
+    out.push(b.thirds);
+}
+
+fn save_fds_drive(b: &FdsDrive, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fds_drive b.now }*/
+{
+    out.push(b.side);
+    out.push(b.head);
+    put_u32(out, b.wait);
+    put_u32(out, b.place);
+}
+
+fn save_fds(b: &Fds, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_fds b.now }*/
+{
+    put_u16(out, b.reload);
+    put_u16(out, b.count);
+    put_bool(out, b.timer_on);
+    put_bool(out, b.timer_repeats);
+    put_bool(out, b.timer_irq);
+    out.push(b.enable);
+    out.push(b.control);
+    out.push(b.ext);
+    out.push(b.row);
+    put_u16(out, b.watch);
+    put_bool(out, b.watch_irq);
+    put_bool(out, b.used_ram);
+    save_fds_link(&b.link, out);
+    save_fds_drive(&b.drive, out);
+    save_fds_sound_state(&b.sound, out);
+}
+
+fn exp_latch_late_tag(kind: ExpLatchKind) -> u8
+/*    ensures codec { result ≡ specs.exp_latch_late_tag kind }*/
+{
+    match kind {
+        ExpLatchKind::M585 => 27,
+        ExpLatchKind::M586 => 28,
+        ExpLatchKind::M589 => 29,
+        ExpLatchKind::M590 => 30,
+        ExpLatchKind::M591 => 31,
+        ExpLatchKind::M592 => 32,
+        ExpLatchKind::M592Wide => 33,
+        ExpLatchKind::M599 => 34,
+        ExpLatchKind::M603 => 35,
+        ExpLatchKind::M606 => 36,
+        ExpLatchKind::M607 => 37,
+        ExpLatchKind::M608 => 38,
+        ExpLatchKind::M610 => 39,
+        ExpLatchKind::M611 => 40,
+        ExpLatchKind::M612 => 41,
+        ExpLatchKind::M619 => 42,
+        ExpLatchKind::M622 => 43,
+        ExpLatchKind::M623 => 44,
+        ExpLatchKind::M624 => 45,
+        ExpLatchKind::M625 => 46,
+        ExpLatchKind::M626 => 47,
+        ExpLatchKind::M627 => 48,
+        ExpLatchKind::M628 => 49,
+        ExpLatchKind::M632 => 50,
+        ExpLatchKind::M633 => 51,
+        ExpLatchKind::M634 => 52,
+        // 639.
+        _ => 53,
+    }
+}
+
+fn exp_latch_kind_tag(kind: ExpLatchKind) -> u8
+/*    ensures codec { result ≡ specs.exp_latch_kind_tag kind }*/
+{
+    match kind {
+        ExpLatchKind::M459 => 0,
+        ExpLatchKind::M462 => 1,
+        ExpLatchKind::M463 => 2,
+        ExpLatchKind::M464 => 3,
+        ExpLatchKind::M465 => 4,
+        ExpLatchKind::M466 => 5,
+        ExpLatchKind::M476 => 6,
+        ExpLatchKind::M477 => 7,
+        ExpLatchKind::M482 => 8,
+        ExpLatchKind::M485 => 9,
+        ExpLatchKind::M488 => 10,
+        ExpLatchKind::M489 => 11,
+        ExpLatchKind::M491 => 12,
+        ExpLatchKind::M492 => 13,
+        ExpLatchKind::M494 => 14,
+        ExpLatchKind::M564 => 15,
+        ExpLatchKind::M573 => 16,
+        ExpLatchKind::M574 => 17,
+        ExpLatchKind::M575 => 18,
+        ExpLatchKind::M576 => 19,
+        ExpLatchKind::M577 => 20,
+        ExpLatchKind::M579 => 21,
+        ExpLatchKind::M580 => 22,
+        ExpLatchKind::M581 => 23,
+        ExpLatchKind::M582 => 24,
+        ExpLatchKind::M583 => 25,
+        ExpLatchKind::M584 => 26,
+        _ => exp_latch_late_tag(kind),
+    }
+}
+
+fn save_exp_latch(b: &ExpLatch, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_latch b.now }*/
+{
+    out.push(exp_latch_kind_tag(b.kind));
+    put_u16(out, b.lines);
+    out.push(b.value);
+    out.extend_from_slice(&b.regs);
+}
+
+fn exp_mmc3_kind_tag(kind: ExpMmc3Kind) -> u8
+/*    ensures codec { result ≡ specs.exp_mmc3_kind_tag kind }*/
+{
+    match kind {
+        ExpMmc3Kind::M475 => 0,
+        ExpMmc3Kind::M478 => 1,
+        ExpMmc3Kind::M480 => 2,
+        ExpMmc3Kind::M480One => 3,
+        ExpMmc3Kind::M480Two => 4,
+        ExpMmc3Kind::M484 => 5,
+        ExpMmc3Kind::M490 => 6,
+        ExpMmc3Kind::M503 => 7,
+        ExpMmc3Kind::M504 => 8,
+        ExpMmc3Kind::M505 => 9,
+        ExpMmc3Kind::M506 => 10,
+        ExpMmc3Kind::M507 => 11,
+        ExpMmc3Kind::M508 => 12,
+        ExpMmc3Kind::M509 => 13,
+        ExpMmc3Kind::M510 => 14,
+        ExpMmc3Kind::M511 => 15,
+        ExpMmc3Kind::M511One => 16,
+        ExpMmc3Kind::M566 => 17,
+        ExpMmc3Kind::M567 => 18,
+        ExpMmc3Kind::M568 => 19,
+        ExpMmc3Kind::M568One => 20,
+        ExpMmc3Kind::M569 => 21,
+        ExpMmc3Kind::M572 => 22,
+        ExpMmc3Kind::M578 => 23,
+        ExpMmc3Kind::M596 => 24,
+        ExpMmc3Kind::M597 => 25,
+        ExpMmc3Kind::M616 => 26,
+        ExpMmc3Kind::M618 => 27,
+        ExpMmc3Kind::M618One => 28,
+        ExpMmc3Kind::M618Two => 29,
+        ExpMmc3Kind::M620 => 30,
+        ExpMmc3Kind::M629 => 31,
+        ExpMmc3Kind::M630 => 32,
+        ExpMmc3Kind::M631 => 33,
+    }
+}
+
+fn save_exp_mmc3(b: &ExpMmc3, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_mmc3 b.now }*/
+{
+    out.push(exp_mmc3_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn exp_regs_kind_tag(kind: ExpRegsKind) -> u8
+/*    ensures codec { result ≡ specs.exp_regs_kind_tag kind }*/
+{
+    match kind {
+        ExpRegsKind::M181 => 0,
+        ExpRegsKind::M239 => 1,
+        ExpRegsKind::M343 => 2,
+        ExpRegsKind::M343One => 3,
+        ExpRegsKind::M486 => 4,
+        ExpRegsKind::M557 => 5,
+        ExpRegsKind::M587 => 6,
+        ExpRegsKind::M588 => 7,
+        ExpRegsKind::M598 => 8,
+        ExpRegsKind::M605 => 9,
+        ExpRegsKind::M609 => 10,
+        ExpRegsKind::M614 => 11,
+        ExpRegsKind::M615 => 12,
+        ExpRegsKind::M640 => 13,
+    }
+}
+
+fn save_exp_regs(b: &ExpRegs, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_regs b.now }*/
+{
+    out.push(exp_regs_kind_tag(b.kind));
+    out.push(b.index);
+    out.extend_from_slice(&b.regs);
+}
+
+fn exp_mmc1_kind_tag(kind: ExpMmc1Kind) -> u8
+/*    ensures codec { result ≡ specs.exp_mmc1_kind_tag kind }*/
+{
+    match kind {
+        ExpMmc1Kind::M483 => 0,
+        ExpMmc1Kind::M498 => 1,
+        ExpMmc1Kind::M499 => 2,
+        ExpMmc1Kind::M546 => 3,
+        ExpMmc1Kind::M613 => 4,
+        ExpMmc1Kind::M621 => 5,
+        ExpMmc1Kind::M637 => 6,
+        ExpMmc1Kind::M638 => 7,
+    }
+}
+
+fn save_exp_mmc1(b: &ExpMmc1, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_mmc1 b.now }*/
+{
+    out.push(exp_mmc1_kind_tag(b.kind));
+    out.push(b.outer);
+    out.push(b.latch);
+    save_mmc1(&b.mmc1, out);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn exp_vrc_kind_tag(kind: ExpVrcKind) -> u8
+/*    ensures codec { result ≡ specs.exp_vrc_kind_tag kind }*/
+{
+    match kind {
+        ExpVrcKind::M559 => 0,
+        ExpVrcKind::M563 => 1,
+        ExpVrcKind::M563One => 2,
+        ExpVrcKind::M565 => 3,
+        ExpVrcKind::M570 => 4,
+        ExpVrcKind::M571 => 5,
+        ExpVrcKind::M571One => 6,
+        ExpVrcKind::M571Two => 7,
+        ExpVrcKind::M617 => 8,
+        ExpVrcKind::M617One => 9,
+        ExpVrcKind::M635 => 10,
+    }
+}
+
+fn save_exp_vrc(b: &ExpVrc, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_vrc b.now }*/
+{
+    out.push(exp_vrc_kind_tag(b.kind));
+    out.push(b.outer);
+    out.extend_from_slice(&b.tables);
+    put_bool(out, b.on);
+    put_bool(out, b.pending);
+    put_bool(out, b.a12);
+    out.push(b.ticks);
+    out.push(b.count);
+    save_vrc24(&b.vrc, out);
+}
+
+fn exp_lone_kind_tag(kind: ExpLoneKind) -> u8
+/*    ensures codec { result ≡ specs.exp_lone_kind_tag kind }*/
+{
+    match kind {
+        ExpLoneKind::M84 => 0,
+        ExpLoneKind::M100 => 1,
+        ExpLoneKind::M186 => 2,
+        ExpLoneKind::M413 => 3,
+        ExpLoneKind::M171 => 4,
+    }
+}
+
+fn save_exp_lone(b: &ExpLone, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_lone b.now }*/
+{
+    out.push(exp_lone_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_u32(out, b.pointer);
+    save_mmc3(&b.chip, out);
+}
+
+fn guise_tag(guise: Guise) -> u8
+/*    ensures codec { result ≡ specs.guise_tag guise }*/
+{
+    match guise {
+        Guise::Menu => 0,
+        Guise::Uxrom => 1,
+        Guise::Bnrom => 2,
+        Guise::Cnrom => 3,
+        Guise::Konami => 4,
+        Guise::Axrom => 5,
+        Guise::Gnrom => 6,
+        Guise::M152 => 7,
+        Guise::Unrom512 => 8,
+        Guise::If12 => 9,
+        Guise::Lf36 => 10,
+        Guise::Misc => 11,
+        Guise::Nanjing => 12,
+        Guise::Vrc1 => 13,
+        Guise::Vrc3 => 14,
+        Guise::Vrc6 => 15,
+        Guise::Vrc6b => 16,
+        Guise::Vrc7 => 17,
+        Guise::H3001 => 18,
+        Guise::Sxrom => 19,
+        Guise::Surom => 20,
+        Guise::Txrom => 21,
+        Guise::Hkrom => 22,
+        Guise::Txsrom => 23,
+        Guise::M189 => 24,
+        Guise::Qj => 25,
+        Guise::Tc3294 => 26,
+        Guise::Vrc2a => 27,
+        Guise::Vrc2b => 28,
+        Guise::Vrc2c => 29,
+        Guise::Vrc4a => 30,
+        Guise::Vrc4b => 31,
+        Guise::Vrc4e => 32,
+        Guise::Pxrom => 33,
+        Guise::Fxrom => 34,
+        Guise::Fme7 => 35,
+    }
+}
+
+fn save_chip(c: &Chip, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_chip c.now }*/
+{
+    match c {
+        Chip::Plain => out.push(0),
+        Chip::Timer(m) => { out.push(1); save_vrc24(m, out); }
+        Chip::Mmc1(m) => { out.push(2); save_mmc1(m, out); }
+        Chip::Mmc3(m) => { out.push(3); save_mmc3(m, out); }
+        Chip::Vrc(m) => { out.push(4); save_vrc24(m, out); }
+        Chip::Mmc24(m) => { out.push(5); save_mmc24(m, out); }
+        Chip::Fme7(m) => { out.push(6); save_fme7(m, out); }
+    }
+}
+
+fn save_guised(b: &Guised, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_guised b.now }*/
+{
+    out.push(guise_tag(b.guise));
+    save_chip(&b.chip, out);
+    out.extend_from_slice(&b.own);
+    put_u16(out, b.count);
+    put_bool(out, b.pending);
+}
+
+fn exp_host_kind_tag(kind: ExpHostKind) -> u8
+/*    ensures codec { result ≡ specs.exp_host_kind_tag kind }*/
+{
+    match kind {
+        ExpHostKind::M446 => 0,
+        ExpHostKind::M468 => 1,
+    }
+}
+
+fn save_exp_host(b: &ExpHost, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_host b.now }*/
+{
+    out.push(exp_host_kind_tag(b.kind));
+    out.push(b.submapper);
+    out.extend_from_slice(&b.regs);
+    out.extend_from_slice(&b.kept);
+    save_guised(&b.inside, out);
+}
+
+fn exp_onebus_kind_tag(kind: ExpOneBusKind) -> u8
+/*    ensures codec { result ≡ specs.exp_onebus_kind_tag kind }*/
+{
+    match kind {
+        ExpOneBusKind::M256 => 0,
+        ExpOneBusKind::M270 => 1,
+        ExpOneBusKind::M408 => 2,
+        ExpOneBusKind::M436 => 3,
+    }
+}
+
+fn save_exp_onebus(b: &ExpOneBus, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp_onebus b.now }*/
+{
+    out.push(exp_onebus_kind_tag(b.kind));
+    out.push(b.submapper);
+    out.extend_from_slice(&b.cpu);
+    out.extend_from_slice(&b.ppu);
+    out.extend_from_slice(&b.own);
+    put_u16(out, b.seen);
+    out.push(b.same);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn save_exp(b: &Exp, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_exp b.now }*/
+{
+    match b {
+        Exp::Latch(b) => { out.push(0); save_exp_latch(b, out); }
+        Exp::Mmc3(b) => { out.push(1); save_exp_mmc3(b, out); }
+        Exp::Regs(b) => { out.push(2); save_exp_regs(b, out); }
+        Exp::Mmc1(b) => { out.push(3); save_exp_mmc1(b, out); }
+        Exp::Vrc(b) => { out.push(4); save_exp_vrc(b, out); }
+        Exp::Lone(b) => { out.push(5); save_exp_lone(b, out); }
+        Exp::Host(b) => { out.push(6); save_exp_host(b, out); }
+        Exp::OneBus(b) => { out.push(7); save_exp_onebus(b, out); }
+    }
+}
+
+fn mmc3x_kind_tag(kind: Mmc3xKind) -> u8
+/*    ensures codec { result ≡ specs.mmc3x_kind_tag kind }*/
+{
+    match kind {
+        Mmc3xKind::M37 => 0,
+        Mmc3xKind::M44 => 1,
+        Mmc3xKind::M45 => 2,
+        Mmc3xKind::M47 => 3,
+        Mmc3xKind::M49 => 4,
+        Mmc3xKind::M52 => 5,
+        Mmc3xKind::M52Ram => 6,
+        Mmc3xKind::M52Wide => 7,
+        Mmc3xKind::M74 => 8,
+        Mmc3xKind::M114 => 9,
+        Mmc3xKind::M114Other => 10,
+        Mmc3xKind::M115 => 11,
+        Mmc3xKind::M119 => 12,
+        Mmc3xKind::M123 => 13,
+        Mmc3xKind::M187 => 14,
+        Mmc3xKind::M189 => 15,
+        Mmc3xKind::M191 => 16,
+        Mmc3xKind::M191Outer => 17,
+        Mmc3xKind::M192 => 18,
+        Mmc3xKind::M194 => 19,
+        Mmc3xKind::M196 => 20,
+        Mmc3xKind::M196A1 => 21,
+        Mmc3xKind::M196A2 => 22,
+        Mmc3xKind::M196Bank => 23,
+        Mmc3xKind::M197 => 24,
+        Mmc3xKind::M197High => 25,
+        Mmc3xKind::M197Split => 26,
+        Mmc3xKind::M197Outer => 27,
+        Mmc3xKind::M205 => 28,
+        Mmc3xKind::M245 => 29,
+        Mmc3xKind::M250 => 30,
+        Mmc3xKind::M254 => 31,
+        Mmc3xKind::M262 => 32,
+        Mmc3xKind::M367 => 33,
+        Mmc3xKind::M410 => 34,
+        Mmc3xKind::M472 => 35,
+        Mmc3xKind::M473 => 36,
+    }
+}
+
+fn save_mmc3x(b: &Mmc3x, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc3x b.now }*/
+{
+    out.push(mmc3x_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    save_mmc3(&b.mmc3, out);
+}
+
+fn save_mmc1(b: &Mmc1, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc1 b.now }*/
+{
+    out.push(b.shift);
+    out.push(b.count);
+    out.push(b.control);
+    out.push(b.chr_bank0);
+    out.push(b.chr_bank1);
+    out.push(b.prg_bank);
+    out.push(b.write_cooldown);
+    put_bool(out, b.ppu_a12);
+}
+
+fn save_event(b: &Event, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_event b.now }*/
+{
+    save_mmc1(&b.mmc1, out);
+    put_bool(out, b.unlocked);
+    put_bool(out, b.held);
+    put_u32(out, b.timer);
+    out.push(b.switches);
+}
+
+fn disk_kind_tag(kind: DiskKind) -> u8
+/*    ensures codec { result ≡ specs.disk_kind_tag kind }*/
+{
+    match kind {
+        DiskKind::M40 => 0,
+        DiskKind::M40Multi => 1,
+        DiskKind::M42 => 2,
+        DiskKind::M43 => 3,
+        DiskKind::M50 => 4,
+        DiskKind::M56 => 5,
+        DiskKind::M103 => 6,
+        DiskKind::M106 => 7,
+        DiskKind::M108High => 8,
+        DiskKind::M108Both => 9,
+        DiskKind::M108Prg => 10,
+        DiskKind::M108Chr => 11,
+        DiskKind::M120 => 12,
+        DiskKind::M125 => 13,
+        DiskKind::M142 => 14,
+        DiskKind::M302 => 15,
+        DiskKind::M304 => 16,
+        DiskKind::M305 => 17,
+        DiskKind::M306 => 18,
+        DiskKind::M307 => 19,
+        DiskKind::M309 => 20,
+        DiskKind::M312 => 21,
+        DiskKind::M346 => 22,
+        DiskKind::M347 => 23,
+        DiskKind::M357 => 24,
+        DiskKind::M368 => 25,
+        DiskKind::M415 => 26,
+        DiskKind::M416 => 27,
+        DiskKind::M522 => 28,
+        DiskKind::M535 => 29,
+        DiskKind::M538 => 30,
+        DiskKind::M539 => 31,
+        DiskKind::M548 => 32,
+        DiskKind::M554 => 33,
+        DiskKind::M303 => 34,
+        DiskKind::M549 => 35,
+    }
+}
+
+fn save_disk(b: &Disk, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_disk b.now }*/
+{
+    out.push(disk_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+    put_bool(out, b.irq_on);
+    put_u16(out, b.irq_count);
+    put_bool(out, b.irq_pending);
+}
+
+fn menu_kind_tag(kind: MenuKind) -> u8
+/*    ensures codec { result ≡ specs.menu_kind_tag kind }*/
+{
+    match kind {
+        MenuKind::M29 => 0,
+        MenuKind::M63 => 1,
+        MenuKind::M63Small => 2,
+        MenuKind::M81 => 3,
+        MenuKind::M174 => 4,
+        MenuKind::M235 => 5,
+        MenuKind::M261 => 6,
+        MenuKind::M265 => 7,
+        MenuKind::M271 => 8,
+        MenuKind::M285 => 9,
+        MenuKind::M285Jy => 10,
+        MenuKind::M288 => 11,
+        MenuKind::M299 => 12,
+        MenuKind::M300 => 13,
+        MenuKind::M338 => 14,
+        MenuKind::M340 => 15,
+        MenuKind::M341 => 16,
+        MenuKind::M349 => 17,
+        MenuKind::M375 => 18,
+        MenuKind::M378 => 19,
+        MenuKind::M379 => 20,
+        MenuKind::M380 => 21,
+        MenuKind::M380Uorom => 22,
+        MenuKind::M381 => 23,
+        MenuKind::M382 => 24,
+        MenuKind::M385 => 25,
+        MenuKind::M402 => 26,
+        MenuKind::M409 => 27,
+        MenuKind::M414 => 28,
+        MenuKind::M429 => 29,
+        MenuKind::M429Single => 30,
+        MenuKind::M429Conflict => 31,
+        MenuKind::M435 => 32,
+        MenuKind::M438 => 33,
+        MenuKind::M449 => 34,
+        MenuKind::M453 => 35,
+        MenuKind::M454 => 36,
+        MenuKind::M481 => 37,
+        MenuKind::M519 => 38,
+        MenuKind::M541 => 39,
+        MenuKind::M214 => 40,
+        MenuKind::M217 => 41,
+        MenuKind::M277 => 42,
+        MenuKind::M279 => 43,
+        MenuKind::M280 => 44,
+    }
+}
+
+fn save_menu(b: &Menu, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_menu b.now }*/
+{
+    out.push(menu_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+}
+
+fn outer_kind_tag(kind: OuterKind) -> u8
+/*    ensures codec { result ≡ specs.outer_kind_tag kind }*/
+{
+    match kind {
+        OuterKind::M31 => 0,
+        OuterKind::M122 => 1,
+        OuterKind::M166 => 2,
+        OuterKind::M167 => 3,
+        OuterKind::M236 => 4,
+        OuterKind::M236Ram => 5,
+        OuterKind::M237 => 6,
+        OuterKind::M274 => 7,
+        OuterKind::M286 => 8,
+        OuterKind::M289 => 9,
+        OuterKind::M293 => 10,
+        OuterKind::M294 => 11,
+        OuterKind::M310 => 12,
+        OuterKind::M314 => 13,
+        OuterKind::M319 => 14,
+        OuterKind::M320 => 15,
+        OuterKind::M324 => 16,
+        OuterKind::M332 => 17,
+        OuterKind::M335 => 18,
+        OuterKind::M336 => 19,
+        OuterKind::M336Conflict => 20,
+        OuterKind::M336Low => 21,
+        OuterKind::M337 => 22,
+        OuterKind::M350 => 23,
+        OuterKind::M389 => 24,
+        OuterKind::M396 => 25,
+        OuterKind::M396Jy => 26,
+        OuterKind::M396Gn => 27,
+        OuterKind::M396Low => 28,
+        OuterKind::M403 => 29,
+        OuterKind::M434 => 30,
+        OuterKind::M437 => 31,
+        OuterKind::M439 => 32,
+        OuterKind::M470 => 33,
+        OuterKind::M487 => 34,
+        OuterKind::M493 => 35,
+        OuterKind::M521 => 36,
+        OuterKind::M533 => 37,
+    }
+}
+
+fn save_outer(b: &Outer, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_outer b.now }*/
+{
+    out.push(outer_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+}
+
+fn multi_kind_tag(kind: MultiKind) -> u8
+/*    ensures codec { result ≡ specs.multi_kind_tag kind }*/
+{
+    match kind {
+        MultiKind::M15 => 0,
+        MultiKind::M15Open => 1,
+        MultiKind::M41 => 2,
+        MultiKind::M46 => 3,
+        MultiKind::M57 => 4,
+        MultiKind::M58 => 5,
+        MultiKind::M59 => 6,
+        MultiKind::M61 => 7,
+        MultiKind::M61Wide => 8,
+        MultiKind::M62 => 9,
+        MultiKind::M143 => 10,
+        MultiKind::M177 => 11,
+        MultiKind::M178 => 12,
+        MultiKind::M188 => 13,
+        MultiKind::M200 => 14,
+        MultiKind::M200Small => 15,
+        MultiKind::M201 => 16,
+        MultiKind::M202 => 17,
+        MultiKind::M203 => 18,
+        MultiKind::M212 => 19,
+        MultiKind::M221 => 20,
+        MultiKind::M225 => 21,
+        MultiKind::M226 => 22,
+        MultiKind::M227 => 23,
+        MultiKind::M227Open => 24,
+        MultiKind::M227Pads => 25,
+        MultiKind::M227Low => 26,
+        MultiKind::M228 => 27,
+        MultiKind::M229 => 28,
+        MultiKind::M231 => 29,
+        MultiKind::M242 => 30,
+        MultiKind::M242Open => 31,
+        MultiKind::M242Two => 32,
+        MultiKind::M290 => 33,
+        MultiKind::M60 => 34,
+        MultiKind::M230 => 35,
+        MultiKind::M234 => 36,
+    }
+}
+
+fn save_multi(b: &Multi, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_multi b.now }*/
+{
+    out.push(multi_kind_tag(b.kind));
+    out.extend_from_slice(&b.regs);
+}
+
+fn save_mmc5_ctrl(b: &Mmc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc5_ctrl b.now }*/
+{
+    out.push(b.prg_mode);
+    out.push(b.chr_mode);
+    out.push(b.prg_ram_protect1);
+    out.push(b.prg_ram_protect2);
+    out.push(b.exram_mode);
+    out.push(b.nt_map);
+    out.push(b.fill_tile);
+    out.push(b.fill_color);
+    out.push(b.prg_ram_bank);
+    out.extend_from_slice(&b.prg_banks);
+}
+
+fn save_mmc5_tail(b: &Mmc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc5_tail b.now }*/
+{
+    out.extend_from_slice(&b.chr_lo);
+    out.extend_from_slice(&b.chr_hi_latched);
+    out.push(b.chr_hi);
+    out.push(b.split_mode);
+    out.push(b.split_scroll);
+    out.push(b.split_bank);
+    out.push(b.irq_scanline);
+    put_bool(out, b.irq_enabled);
+    out.push(b.scanline_counter);
+    out.push(b.mult_a);
+    out.push(b.mult_b);
+}
+
+fn save_mmc5_snoop(b: &Mmc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc5_snoop b.now }*/
+{
+    put_u16(out, b.last_nt_addr);
+    out.push(b.nt_match_count);
+    out.push(b.m2_idle);
+    out.push(b.fetch);
+    put_bool(out, b.counting);
+    put_bool(out, b.background);
+    out.push(b.shown);
+}
+
+fn save_mmc5_split(b: &Mmc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc5_split b.now }*/
+{
+    put_bool(out, b.split_reached);
+    out.push(b.split_pipe);
+    out.push(b.split_line);
+    out.push(b.ext);
+}
+
+fn save_mmc5(b: &Mmc5, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_mmc5 b.now }*/
+{
+    save_mmc5_ctrl(b, out);
+    save_mmc5_tail(b, out);
+    save_mmc5_snoop(b, out);
+    save_mmc5_split(b, out);
+}
+
+fn save_board(board: &Board, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_board board.now }*/
+{
+    match board {
+        Board::Nrom => out.push(0),
+        Board::Mmc1(b) => { out.push(1); save_mmc1(b, out); }
+        Board::Uxrom(b) => {
+            out.push(2);
+            out.push(b.bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Cnrom(b) => {
+            out.push(3);
+            out.push(b.bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Mmc3(b) => {
+            out.push(4);
+            save_mmc3(b, out);
+        }
+        Board::Axrom(b) => {
+            out.push(5);
+            out.push(b.prg_bank);
+            put_bool(out, b.nametable_high);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Bnrom(b) => {
+            out.push(6);
+            out.push(b.prg_bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Nina001(b) => {
+            out.push(7);
+            out.push(b.prg_bank);
+            out.push(b.chr_bank0);
+            out.push(b.chr_bank1);
+        }
+        Board::Gxrom(b) => {
+            out.push(8);
+            out.push(b.prg_bank);
+            out.push(b.chr_bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::ColorDreams(b) => {
+            out.push(9);
+            out.push(b.prg_bank);
+            out.push(b.chr_bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Cprom(b) => {
+            out.push(10);
+            out.push(b.chr_bank);
+            put_bool(out, b.bus_conflicts);
+        }
+        Board::Camerica(b) => {
+            out.push(11);
+            out.push(b.prg_bank);
+            put_bool(out, b.single_screen);
+            put_bool(out, b.nametable_high);
+            put_bool(out, b.fire_hawk_compat);
+        }
+        Board::Vrc24(b) => { out.push(12); save_vrc24(b, out); }
+        Board::Fme7(b) => { out.push(13); save_fme7(b, out); }
+        Board::Mmc24(b) => { out.push(14); save_mmc24(b, out); }
+        Board::Action53(b) => { out.push(15); save_action53(b, out); }
+        Board::Irem78(b) => { out.push(16); save_irem78(b, out); }
+        Board::Txsrom(b) => { out.push(17); save_mmc3(&b.mmc3, out); }
+        Board::Unrom180(b) => { out.push(18); save_unrom180(b, out); }
+        Board::Mmc5(b) => { out.push(19); save_mmc5(b, out); }
+        Board::Latch(b) => { out.push(20); save_latch(b, out); }
+        Board::Paged(b) => { out.push(21); save_paged(b, out); }
+        Board::Ntbank(b) => { out.push(22); save_ntbank(b, out); }
+        Board::Fcg(b) => { out.push(23); save_fcg(b, out); }
+        Board::Mmc3x(b) => { out.push(24); save_mmc3x(b, out); }
+        Board::Multi(b) => { out.push(25); save_multi(b, out); }
+        Board::Event(b) => { out.push(26); save_event(b, out); }
+        Board::Disk(b) => { out.push(27); save_disk(b, out); }
+        Board::Menu(b) => { out.push(28); save_menu(b, out); }
+        Board::Outer(b) => { out.push(29); save_outer(b, out); }
+        Board::Mmc3Multi(b) => { out.push(30); save_mmc3multi(b, out); }
+        Board::Mmc3Port(b) => { out.push(31); save_mmc3port(b, out); }
+        Board::Mmc3Clone(b) => { out.push(32); save_mmc3clone(b, out); }
+        Board::Jy(b) => { out.push(33); save_jy(b, out); }
+        Board::VrcClone(b) => { out.push(34); save_vrcclone(b, out); }
+        Board::Mmc3Ext(b) => { out.push(35); save_mmc3ext(b, out); }
+        Board::Counted(b) => { out.push(36); save_counted(b, out); }
+        Board::AutoChr(b) => { out.push(37); save_autochr(b, out); }
+        Board::Mmc1Multi(b) => { out.push(38); save_mmc1multi(b, out); }
+        Board::Lone(b) => { out.push(39); save_lone(b, out); }
+        Board::MultiChip(b) => { out.push(40); save_multichip(b, out); }
+        Board::Mmc3Vram(b) => { out.push(41); save_mmc3vram(b, out); }
+        Board::Mmc3Chip(b) => { out.push(42); save_mmc3chip(b, out); }
+        Board::Vrc5(b) => { out.push(43); save_vrc5(b, out); }
+        Board::Tilebank(b) => { out.push(44); save_tilebank(b, out); }
+        Board::Pic(b) => { out.push(45); save_pic(b, out); }
+        Board::RamCart(b) => { out.push(46); save_ramcart(b, out); }
+        Board::Fds(b) => { out.push(47); save_fds(b, out); }
+        Board::Exp(b) => { out.push(48); save_exp(b, out); }
+    }
+}
+
+fn load_mmc1(data: &[u8], pos: &mut usize) -> Result<Mmc1, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc1 «data».now pos.old pos.new result }*/
+{
+    let shift = get_u8(data, pos)?;
+    let count = get_u8(data, pos)?;
+    let control = get_u8(data, pos)?;
+    let chr_bank0 = get_u8(data, pos)?;
+    let chr_bank1 = get_u8(data, pos)?;
+    let prg_bank = get_u8(data, pos)?;
+    let write_cooldown = get_u8(data, pos)?;
+    let ppu_a12 = get_bool(data, pos)?;
+    if shift > 0x1F
+        || count > 4
+        || control > 0x1F
+        || chr_bank0 > 0x1F
+        || chr_bank1 > 0x1F
+        || prg_bank > 0x1F
+        || write_cooldown > 2
+    {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Mmc1 { shift, count, control, chr_bank0, chr_bank1, prg_bank, write_cooldown, ppu_a12 })
+}
+
+fn load_mmc3(data: &[u8], pos: &mut usize) -> Result<Mmc3, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3 «data».now pos.old pos.new result }*/
+{
+    let bank_select = get_u8(data, pos)?;
+    if data.len() - *pos < 8 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut regs = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        regs[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 8;
+    let mirror_horizontal = get_bool(data, pos)?;
+    let prg_ram_enable = get_bool(data, pos)?;
+    let prg_ram_write_protect = get_bool(data, pos)?;
+    let irq_latch = get_u8(data, pos)?;
+    let irq_counter = get_u8(data, pos)?;
+    let irq_reload = get_bool(data, pos)?;
+    let irq_reload_held = get_bool(data, pos)?;
+    let irq_enabled = get_bool(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    let rev_tag = get_u8(data, pos)?;
+    let revision = match rev_tag {
+        0 => Mmc3Revision::SharpB,
+        1 => Mmc3Revision::Alt,
+        2 => Mmc3Revision::Mmc6,
+        3 => Mmc3Revision::McAcc,
+        4 => Mmc3Revision::NecA,
+        5 => Mmc3Revision::NecB,
+        _ => return Err(CartStateError::InvalidEnumTag(rev_tag)),
+    };
+    let a12_last = get_bool(data, pos)?;
+    let a12_low_cycles = get_u8(data, pos)?;
+    if a12_low_cycles > 8 {
+        return Err(CartStateError::InvalidValue);
+    }
+    let mmc6_ram_protect = get_u8(data, pos)?;
+    if mmc6_ram_protect > 15 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Mmc3 {
+        bank_select,
+        regs,
+        mirror_horizontal,
+        prg_ram_enable,
+        prg_ram_write_protect,
+        mmc6_ram_protect,
+        irq_latch,
+        irq_counter,
+        irq_reload,
+        irq_reload_held,
+        irq_enabled,
+        irq_pending,
+        revision,
+        a12_last,
+        a12_low_cycles,
+    })
+}
+
+fn board_tag(board: &Board) -> u8
+/*    ensures codec { result ≡ specs.board_tag board.now }*/
+{
+    match board {
+        Board::Nrom => 0,
+        Board::Mmc1(_) => 1,
+        Board::Uxrom(_) => 2,
+        Board::Cnrom(_) => 3,
+        Board::Mmc3(_) => 4,
+        Board::Axrom(_) => 5,
+        Board::Bnrom(_) => 6,
+        Board::Nina001(_) => 7,
+        Board::Gxrom(_) => 8,
+        Board::ColorDreams(_) => 9,
+        Board::Cprom(_) => 10,
+        Board::Camerica(_) => 11,
+        Board::Vrc24(_) => 12,
+        Board::Fme7(_) => 13,
+        Board::Mmc24(_) => 14,
+        Board::Action53(_) => 15,
+        Board::Irem78(_) => 16,
+        Board::Txsrom(_) => 17,
+        Board::Unrom180(_) => 18,
+        Board::Mmc5(_) => 19,
+        Board::Latch(_) => 20,
+        Board::Paged(_) => 21,
+        Board::Ntbank(_) => 22,
+        Board::Fcg(_) => 23,
+        Board::Mmc3x(_) => 24,
+        Board::Multi(_) => 25,
+        Board::Event(_) => 26,
+        Board::Disk(_) => 27,
+        Board::Menu(_) => 28,
+        Board::Outer(_) => 29,
+        Board::Mmc3Multi(_) => 30,
+        Board::Mmc3Port(_) => 31,
+        Board::Mmc3Clone(_) => 32,
+        Board::Jy(_) => 33,
+        Board::VrcClone(_) => 34,
+        Board::Mmc3Ext(_) => 35,
+        Board::Counted(_) => 36,
+        Board::AutoChr(_) => 37,
+        Board::Mmc1Multi(_) => 38,
+        Board::Lone(_) => 39,
+        Board::MultiChip(_) => 40,
+        Board::Mmc3Vram(_) => 41,
+        Board::Mmc3Chip(_) => 42,
+        Board::Vrc5(_) => 43,
+        Board::Tilebank(_) => 44,
+        Board::Pic(_) => 45,
+        Board::RamCart(_) => 46,
+        Board::Fds(_) => 47,
+        Board::Exp(_) => 48,
+    }
+}
+
+fn load_vrc24_variant(data: &[u8], pos: &mut usize) -> Result<Vrc24Variant, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_vrc24_variant «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Vrc24Variant::Vrc2a),
+        1 => Ok(Vrc24Variant::Vrc2b),
+        2 => Ok(Vrc24Variant::Vrc2c),
+        3 => Ok(Vrc24Variant::Vrc4a),
+        4 => Ok(Vrc24Variant::Vrc4b),
+        5 => Ok(Vrc24Variant::Vrc4c),
+        6 => Ok(Vrc24Variant::Vrc4d),
+        7 => Ok(Vrc24Variant::Vrc4e),
+        8 => Ok(Vrc24Variant::Vrc4f),
+        9 => Ok(Vrc24Variant::M21Compat),
+        10 => Ok(Vrc24Variant::M23Compat),
+        11 => Ok(Vrc24Variant::M25Compat),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_vrc24(data: &[u8], pos: &mut usize) -> Result<Vrc24, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_vrc24 «data».now pos.old pos.new result }*/
+{
+    let variant = load_vrc24_variant(data, pos)?;
+    let prg_bank0 = get_u8(data, pos)?;
+    let prg_bank1 = get_u8(data, pos)?;
+    let prg_swap = get_bool(data, pos)?;
+    let prg_ram_enable = get_bool(data, pos)?;
+    let chr_lo = get_bytes8(data, pos)?;
+    let chr_hi = get_bytes8(data, pos)?;
+    let mirroring = get_u8(data, pos)?;
+    let microwire_latch = get_u8(data, pos)?;
+    let irq_latch = get_u8(data, pos)?;
+    let irq_counter = get_u8(data, pos)?;
+    let irq_prescaler = get_u16(data, pos)?;
+    let irq_mode_cycle = get_bool(data, pos)?;
+    let irq_enabled = get_bool(data, pos)?;
+    let irq_enable_after_ack = get_bool(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    if prg_bank0 > 31 || prg_bank1 > 31 || mirroring > 3 || microwire_latch > 1 || irq_prescaler > 341 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Vrc24 {
+        variant,
+        prg_bank0,
+        prg_bank1,
+        prg_swap,
+        prg_ram_enable,
+        chr_lo,
+        chr_hi,
+        mirroring,
+        microwire_latch,
+        irq_latch,
+        irq_counter,
+        irq_prescaler,
+        irq_mode_cycle,
+        irq_enabled,
+        irq_enable_after_ack,
+        irq_pending,
+    })
+}
+
+fn load_fme7(data: &[u8], pos: &mut usize) -> Result<Fme7, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fme7 «data».now pos.old pos.new result }*/
+{
+    let command = get_u8(data, pos)?;
+    let chr_banks = get_bytes8(data, pos)?;
+    let prg0_ctrl = get_u8(data, pos)?;
+    let prg_bank1 = get_u8(data, pos)?;
+    let prg_bank2 = get_u8(data, pos)?;
+    let prg_bank3 = get_u8(data, pos)?;
+    let mirroring = get_u8(data, pos)?;
+    let irq_enable = get_bool(data, pos)?;
+    let irq_counter_enable = get_bool(data, pos)?;
+    let irq_counter = get_u16(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    if command > 15 || prg_bank1 > 63 || prg_bank2 > 63 || prg_bank3 > 63 || mirroring > 3 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Fme7 {
+        command,
+        chr_banks,
+        prg0_ctrl,
+        prg_bank1,
+        prg_bank2,
+        prg_bank3,
+        mirroring,
+        irq_enable,
+        irq_counter_enable,
+        irq_counter,
+        irq_pending,
+    })
+}
+
+fn load_mmc24(data: &[u8], pos: &mut usize) -> Result<Mmc24, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc24 «data».now pos.old pos.new result }*/
+{
+    let is_mmc4 = get_bool(data, pos)?;
+    let prg_bank = get_u8(data, pos)?;
+    let chr0_fd = get_u8(data, pos)?;
+    let chr0_fe = get_u8(data, pos)?;
+    let chr1_fd = get_u8(data, pos)?;
+    let chr1_fe = get_u8(data, pos)?;
+    let latch0_fe = get_bool(data, pos)?;
+    let latch1_fe = get_bool(data, pos)?;
+    let mirror_horizontal = get_bool(data, pos)?;
+    if prg_bank > 15 || chr0_fd > 31 || chr0_fe > 31 || chr1_fd > 31 || chr1_fe > 31 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Mmc24 {
+        is_mmc4,
+        prg_bank,
+        chr0_fd,
+        chr0_fe,
+        chr1_fd,
+        chr1_fe,
+        latch0_fe,
+        latch1_fe,
+        mirror_horizontal,
+    })
+}
+
+fn get_bytes4(data: &[u8], pos: &mut usize) -> Result<[u8; 4], CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_fixed_bytes 4) «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 4 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut out = [0u8; 4];
+    let mut i = 0;
+    while i < 4 {
+        out[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 4;
+    Ok(out)
+}
+
+fn load_mmc5(data: &[u8], pos: &mut usize) -> Result<Mmc5, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc5 «data».now pos.old pos.new result }*/
+{
+    let prg_mode = get_u8(data, pos)?;
+    let chr_mode = get_u8(data, pos)?;
+    let prg_ram_protect1 = get_u8(data, pos)?;
+    let prg_ram_protect2 = get_u8(data, pos)?;
+    let exram_mode = get_u8(data, pos)?;
+    let nt_map = get_u8(data, pos)?;
+    let fill_tile = get_u8(data, pos)?;
+    let fill_color = get_u8(data, pos)?;
+    let prg_ram_bank = get_u8(data, pos)?;
+    let prg_banks = get_bytes4(data, pos)?;
+    let chr_lo = get_bytes12(data, pos)?;
+    let chr_hi_latched = get_bytes12(data, pos)?;
+    let chr_hi = get_u8(data, pos)?;
+    let split_mode = get_u8(data, pos)?;
+    let split_scroll = get_u8(data, pos)?;
+    let split_bank = get_u8(data, pos)?;
+    let irq_scanline = get_u8(data, pos)?;
+    let irq_enabled = get_bool(data, pos)?;
+    let scanline_counter = get_u8(data, pos)?;
+    let mult_a = get_u8(data, pos)?;
+    let mult_b = get_u8(data, pos)?;
+    let last_nt_addr = get_u16(data, pos)?;
+    let nt_match_count = get_u8(data, pos)?;
+    let m2_idle = get_u8(data, pos)?;
+    let fetch = get_u8(data, pos)?;
+    let counting = get_bool(data, pos)?;
+    let background = get_bool(data, pos)?;
+    let shown = get_u8(data, pos)?;
+    let split_reached = get_bool(data, pos)?;
+    let split_pipe = get_u8(data, pos)?;
+    let split_line = get_u8(data, pos)?;
+    let ext = get_u8(data, pos)?;
+    if prg_mode > 3 || chr_mode > 3 || prg_ram_protect1 > 3 || prg_ram_protect2 > 3
+        || exram_mode > 3 || fill_color > 3 || prg_ram_bank > 15 || chr_hi > 3
+        || last_nt_addr > 0x3FFF || nt_match_count > 3 || m2_idle > 3
+        || shown > 7 || split_pipe > 3
+    {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Mmc5 {
+        prg_mode, chr_mode, prg_ram_protect1, prg_ram_protect2, exram_mode, nt_map,
+        fill_tile, fill_color, prg_ram_bank, prg_banks, chr_lo, chr_hi_latched,
+        chr_hi, split_mode, split_scroll, split_bank, irq_scanline, irq_enabled, scanline_counter,
+        mult_a, mult_b, last_nt_addr, nt_match_count, m2_idle, fetch, counting, background, shown,
+        split_reached, split_pipe, split_line, ext,
+    })
+}
+
+fn load_discrete(tag: u8, data: &[u8], pos: &mut usize) -> Result<Board, CartStateError>
+/*    requires in_bounds { (pos.old ≤ length «data».now) × (6 ≤ tag) × (tag ≤ 11) }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_discrete tag) «data».now pos.old pos.new result }*/
+{
+    match tag {
+        6 => {
+            let prg_bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            Ok(Board::Bnrom(Bnrom { prg_bank, bus_conflicts }))
+        }
+        7 => {
+            let prg_bank = get_u8(data, pos)?;
+            let chr_bank0 = get_u8(data, pos)?;
+            let chr_bank1 = get_u8(data, pos)?;
+            Ok(Board::Nina001(Nina001 { prg_bank, chr_bank0, chr_bank1 }))
+        }
+        8 => {
+            let prg_bank = get_u8(data, pos)?;
+            let chr_bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            if prg_bank > 3 || chr_bank > 3 {
+                return Err(CartStateError::InvalidValue);
+            }
+            Ok(Board::Gxrom(Gxrom { prg_bank, chr_bank, bus_conflicts }))
+        }
+        9 => {
+            let prg_bank = get_u8(data, pos)?;
+            let chr_bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            if prg_bank > 3 || chr_bank > 15 {
+                return Err(CartStateError::InvalidValue);
+            }
+            Ok(Board::ColorDreams(ColorDreams { prg_bank, chr_bank, bus_conflicts }))
+        }
+        10 => {
+            let chr_bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            if chr_bank > 3 {
+                return Err(CartStateError::InvalidValue);
+            }
+            Ok(Board::Cprom(Cprom { chr_bank, bus_conflicts }))
+        }
+        _ => {
+            let prg_bank = get_u8(data, pos)?;
+            let single_screen = get_bool(data, pos)?;
+            let nametable_high = get_bool(data, pos)?;
+            let fire_hawk_compat = get_bool(data, pos)?;
+            if prg_bank > 15 {
+                return Err(CartStateError::InvalidValue);
+            }
+            Ok(Board::Camerica(Camerica {
+                prg_bank,
+                single_screen,
+                nametable_high,
+                fire_hawk_compat,
+            }))
+        }
+    }
+}
+
+fn load_action53(data: &[u8], pos: &mut usize) -> Result<Action53, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_action53 «data».now pos.old pos.new result }*/
+{
+    let sel = get_u8(data, pos)?;
+    let chr_bank = get_u8(data, pos)?;
+    let inner_bank = get_u8(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let outer_bank = get_u8(data, pos)?;
+    if sel > 3 || chr_bank > 3 || inner_bank > 15 || mode > 63 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Action53 { sel, chr_bank, inner_bank, mode, outer_bank })
+}
+
+fn load_irem78(data: &[u8], pos: &mut usize) -> Result<Irem78, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_irem78 «data».now pos.old pos.new result }*/
+{
+    let prg_bank = get_u8(data, pos)?;
+    let chr_bank = get_u8(data, pos)?;
+    let mirror_bit = get_bool(data, pos)?;
+    let hv_mirroring = get_bool(data, pos)?;
+    let bus_conflicts = get_bool(data, pos)?;
+    if prg_bank > 7 || chr_bank > 15 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Irem78 { prg_bank, chr_bank, mirror_bit, hv_mirroring, bus_conflicts })
+}
+
+fn load_unrom180(data: &[u8], pos: &mut usize) -> Result<Unrom180, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_unrom180 «data».now pos.old pos.new result }*/
+{
+    let prg_bank = get_u8(data, pos)?;
+    let bus_conflicts = get_bool(data, pos)?;
+    if prg_bank > 7 {
+        return Err(CartStateError::InvalidValue);
+    }
+    Ok(Unrom180 { prg_bank, bus_conflicts })
+}
+
+fn load_latch_kind(data: &[u8], pos: &mut usize) -> Result<LatchKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_latch_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(LatchKind::M38),
+        1 => Ok(LatchKind::M70),
+        2 => Ok(LatchKind::M72),
+        3 => Ok(LatchKind::M79),
+        4 => Ok(LatchKind::M86),
+        5 => Ok(LatchKind::M87),
+        6 => Ok(LatchKind::M89),
+        7 => Ok(LatchKind::M92),
+        8 => Ok(LatchKind::M93),
+        9 => Ok(LatchKind::M94),
+        10 => Ok(LatchKind::M97),
+        11 => Ok(LatchKind::M101),
+        12 => Ok(LatchKind::M107),
+        13 => Ok(LatchKind::M113),
+        14 => Ok(LatchKind::M133),
+        15 => Ok(LatchKind::M140),
+        16 => Ok(LatchKind::M144),
+        17 => Ok(LatchKind::M145),
+        18 => Ok(LatchKind::M148),
+        19 => Ok(LatchKind::M149),
+        20 => Ok(LatchKind::M152),
+        21 => Ok(LatchKind::M184),
+        22 => Ok(LatchKind::M232),
+        23 => Ok(LatchKind::M232Aladdin),
+        24 => Ok(LatchKind::M240),
+        25 => Ok(LatchKind::M241),
+        26 => Ok(LatchKind::M185),
+        27 => Ok(LatchKind::M185Is0),
+        28 => Ok(LatchKind::M185Is1),
+        29 => Ok(LatchKind::M185Is2),
+        30 => Ok(LatchKind::M185Is3),
+        31 => Ok(LatchKind::M77),
+        32 => Ok(LatchKind::M96),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_latch(data: &[u8], pos: &mut usize) -> Result<Latch, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_latch «data».now pos.old pos.new result }*/
+{
+    let kind = load_latch_kind(data, pos)?;
+    let reg = get_u8(data, pos)?;
+    let aux = get_u8(data, pos)?;
+    Ok(Latch { kind, reg, aux })
+}
+
+fn load_paged_kind(data: &[u8], pos: &mut usize) -> Result<PagedKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_paged_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(PagedKind::M206),
+        1 => Ok(PagedKind::M206Fixed),
+        2 => Ok(PagedKind::M88),
+        3 => Ok(PagedKind::M95),
+        4 => Ok(PagedKind::M76),
+        5 => Ok(PagedKind::M154),
+        6 => Ok(PagedKind::N175),
+        7 => Ok(PagedKind::N340),
+        8 => Ok(PagedKind::M18),
+        9 => Ok(PagedKind::M150),
+        10 => Ok(PagedKind::M243),
+        11 => Ok(PagedKind::M137),
+        12 => Ok(PagedKind::M138),
+        13 => Ok(PagedKind::M139),
+        14 => Ok(PagedKind::M141),
+        15 => Ok(PagedKind::M36),
+        16 => Ok(PagedKind::M132),
+        17 => Ok(PagedKind::M173),
+        18 => Ok(PagedKind::M136),
+        19 => Ok(PagedKind::M147),
+        20 => Ok(PagedKind::M172),
+        21 => Ok(PagedKind::M32),
+        22 => Ok(PagedKind::M32Single),
+        23 => Ok(PagedKind::M65),
+        24 => Ok(PagedKind::M33),
+        25 => Ok(PagedKind::M48),
+        26 => Ok(PagedKind::M75),
+        27 => Ok(PagedKind::M73),
+        28 => Ok(PagedKind::M67),
+        29 => Ok(PagedKind::M112),
+        30 => Ok(PagedKind::M156),
+        31 => Ok(PagedKind::M190),
+        32 => Ok(PagedKind::M193),
+        33 => Ok(PagedKind::M246),
+        34 => Ok(PagedKind::M80),
+        35 => Ok(PagedKind::M207),
+        36 => Ok(PagedKind::M82),
+        37 => Ok(PagedKind::M552),
+        38 => Ok(PagedKind::M64),
+        39 => Ok(PagedKind::M158),
+        40 => Ok(PagedKind::M365),
+        41 => Ok(PagedKind::Vs126),
+        42 => Ok(PagedKind::Vs127),
+        43 => Ok(PagedKind::VsXevious),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn get_bytes16(data: &[u8], pos: &mut usize) -> Result<[u8; 16], CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_fixed_bytes 16) «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 16 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 16;
+    Ok(out)
+}
+
+fn get_bytes64(data: &[u8], pos: &mut usize) -> Result<[u8; 64], CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_fixed_bytes 64) «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 64 {
+        return Err(CartStateError::Truncated);
+    }
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 64;
+    Ok(out)
+}
+
+fn load_paged(data: &[u8], pos: &mut usize) -> Result<Paged, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_paged «data».now pos.old pos.new result }*/
+{
+    let kind = load_paged_kind(data, pos)?;
+    let sel = get_u8(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let irq_ctl = get_u8(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_latch = get_u16(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    let a12_last = get_bool(data, pos)?;
+    Ok(Paged {
+        kind, sel, mode, regs, irq_ctl, irq_count, irq_latch, irq_pending, a12_last,
+    })
+}
+
+fn load_ntbank_kind(data: &[u8], pos: &mut usize) -> Result<NtbankKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_ntbank_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(NtbankKind::N163),
+        1 => Ok(NtbankKind::Vrc6a),
+        2 => Ok(NtbankKind::Vrc6b),
+        3 => Ok(NtbankKind::Vrc7),
+        4 => Ok(NtbankKind::Vrc7a),
+        5 => Ok(NtbankKind::Vrc7b),
+        6 => Ok(NtbankKind::Sunsoft4),
+        7 => Ok(NtbankKind::Sunsoft4Dual),
+        8 => Ok(NtbankKind::Unrom512),
+        9 => Ok(NtbankKind::Gtrom),
+        10 => Ok(NtbankKind::M218),
+        11 => Ok(NtbankKind::M417),
+        12 => Ok(NtbankKind::M417Long),
+        13 => Ok(NtbankKind::M326),
+        14 => Ok(NtbankKind::M330),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_ntbank(data: &[u8], pos: &mut usize) -> Result<Ntbank, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_ntbank «data».now pos.old pos.new result }*/
+{
+    let kind = load_ntbank_kind(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let irq_ctl = get_u8(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_scaler = get_u16(data, pos)?;
+    let irq_latch = get_u8(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    Ok(Ntbank { kind, mode, regs, irq_ctl, irq_count, irq_scaler, irq_latch, irq_pending })
+}
+
+fn load_fcg_kind(data: &[u8], pos: &mut usize) -> Result<FcgKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fcg_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(FcgKind::AnyFcg),
+        1 => Ok(FcgKind::AnyFcgSaving),
+        2 => Ok(FcgKind::Fcg12),
+        3 => Ok(FcgKind::Lz),
+        4 => Ok(FcgKind::LzSaving),
+        5 => Ok(FcgKind::LzSmall),
+        6 => Ok(FcgKind::Jump2),
+        7 => Ok(FcgKind::Datach),
+        8 => Ok(FcgKind::DatachTwo),
+        9 => Ok(FcgKind::M636),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_fcg(data: &[u8], pos: &mut usize) -> Result<Fcg, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fcg «data».now pos.old pos.new result }*/
+{
+    let kind = load_fcg_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_latch = get_u16(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    Ok(Fcg { kind, regs, irq_count, irq_latch, irq_pending })
+}
+
+fn load_mmc3multi_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3MultiKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3multi_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3MultiKind::M126),
+        1 => Ok(Mmc3MultiKind::M134),
+        2 => Ok(Mmc3MultiKind::M267),
+        3 => Ok(Mmc3MultiKind::M287),
+        4 => Ok(Mmc3MultiKind::M291),
+        5 => Ok(Mmc3MultiKind::M315),
+        6 => Ok(Mmc3MultiKind::M322),
+        7 => Ok(Mmc3MultiKind::M327),
+        8 => Ok(Mmc3MultiKind::M334),
+        9 => Ok(Mmc3MultiKind::M339),
+        10 => Ok(Mmc3MultiKind::M344),
+        11 => Ok(Mmc3MultiKind::M345),
+        12 => Ok(Mmc3MultiKind::M348),
+        13 => Ok(Mmc3MultiKind::M361),
+        14 => Ok(Mmc3MultiKind::M364),
+        15 => Ok(Mmc3MultiKind::M366),
+        16 => Ok(Mmc3MultiKind::M372),
+        17 => Ok(Mmc3MultiKind::M373),
+        18 => Ok(Mmc3MultiKind::M376),
+        19 => Ok(Mmc3MultiKind::M391),
+        20 => Ok(Mmc3MultiKind::M393),
+        21 => Ok(Mmc3MultiKind::M395),
+        22 => Ok(Mmc3MultiKind::M401),
+        23 => Ok(Mmc3MultiKind::M412),
+        24 => Ok(Mmc3MultiKind::M422),
+        25 => Ok(Mmc3MultiKind::M430),
+        26 => Ok(Mmc3MultiKind::M432),
+        27 => Ok(Mmc3MultiKind::M441),
+        28 => Ok(Mmc3MultiKind::M443),
+        29 => Ok(Mmc3MultiKind::M444),
+        30 => Ok(Mmc3MultiKind::M457),
+        31 => Ok(Mmc3MultiKind::M458),
+        32 => Ok(Mmc3MultiKind::M460),
+        33 => Ok(Mmc3MultiKind::M534),
+        34 => Ok(Mmc3MultiKind::M321),
+        35 => Ok(Mmc3MultiKind::M392),
+        36 => Ok(Mmc3MultiKind::M259),
+        37 => Ok(Mmc3MultiKind::M377),
+        38 => Ok(Mmc3MultiKind::M420),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3multi(data: &[u8], pos: &mut usize) -> Result<Mmc3Multi, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3multi «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3multi_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Multi { kind, mmc3, regs })
+}
+
+fn load_mmc3port_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3PortKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3port_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3PortKind::M260),
+        1 => Ok(Mmc3PortKind::M313),
+        2 => Ok(Mmc3PortKind::M333),
+        3 => Ok(Mmc3PortKind::M353),
+        4 => Ok(Mmc3PortKind::M370),
+        5 => Ok(Mmc3PortKind::M383),
+        6 => Ok(Mmc3PortKind::M411),
+        7 => Ok(Mmc3PortKind::M445),
+        8 => Ok(Mmc3PortKind::M455),
+        9 => Ok(Mmc3PortKind::M456),
+        10 => Ok(Mmc3PortKind::M467),
+        11 => Ok(Mmc3PortKind::M516),
+        12 => Ok(Mmc3PortKind::M545),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3port(data: &[u8], pos: &mut usize) -> Result<Mmc3Port, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3port «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3port_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let place = get_u8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Port { kind, mmc3, regs, place })
+}
+
+fn load_mmc3clone_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3CloneKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3clone_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3CloneKind::M12),
+        1 => Ok(Mmc3CloneKind::M121),
+        2 => Ok(Mmc3CloneKind::M165),
+        3 => Ok(Mmc3CloneKind::M195),
+        4 => Ok(Mmc3CloneKind::M198),
+        5 => Ok(Mmc3CloneKind::M199),
+        6 => Ok(Mmc3CloneKind::M208),
+        7 => Ok(Mmc3CloneKind::M215),
+        8 => Ok(Mmc3CloneKind::M219),
+        9 => Ok(Mmc3CloneKind::M263),
+        10 => Ok(Mmc3CloneKind::M325),
+        11 => Ok(Mmc3CloneKind::M513),
+        12 => Ok(Mmc3CloneKind::M369),
+        13 => Ok(Mmc3CloneKind::M399),
+        14 => Ok(Mmc3CloneKind::M249),
+        15 => Ok(Mmc3CloneKind::T9552),
+        16 => Ok(Mmc3CloneKind::M238),
+        17 => Ok(Mmc3CloneKind::M258),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_jy_kind(data: &[u8], pos: &mut usize) -> Result<JyKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_jy_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(JyKind::M209),
+        1 => Ok(JyKind::M90),
+        2 => Ok(JyKind::M281),
+        3 => Ok(JyKind::M282),
+        4 => Ok(JyKind::M295),
+        5 => Ok(JyKind::M358),
+        6 => Ok(JyKind::M386),
+        7 => Ok(JyKind::M387),
+        8 => Ok(JyKind::M388),
+        9 => Ok(JyKind::M397),
+        10 => Ok(JyKind::M421),
+        11 => Ok(JyKind::M394),
+        12 => Ok(JyKind::M394Split),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_jy_timer(data: &[u8], pos: &mut usize) -> Result<JyIrq, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_jy_timer «data».now pos.old pos.new result }*/
+{
+    let enabled = get_bool(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let prescaler = get_u8(data, pos)?;
+    let counter = get_u8(data, pos)?;
+    let flip = get_u8(data, pos)?;
+    let pending = get_bool(data, pos)?;
+    let a12 = get_bool(data, pos)?;
+    Ok(JyIrq { enabled, mode, prescaler, counter, flip, pending, a12 })
+}
+
+fn load_jy_calc(data: &[u8], pos: &mut usize) -> Result<JyCalc, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_jy_calc «data».now pos.old pos.new result }*/
+{
+    let factor = get_u8(data, pos)?;
+    let moved = get_u16(data, pos)?;
+    let rest = get_u8(data, pos)?;
+    let product = get_u16(data, pos)?;
+    let sum = get_u8(data, pos)?;
+    let test = get_u8(data, pos)?;
+    Ok(JyCalc { factor, moved, rest, product, sum, test })
+}
+
+fn load_jy(data: &[u8], pos: &mut usize) -> Result<Jy, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_jy «data».now pos.old pos.new result }*/
+{
+    let kind = load_jy_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let high = get_bytes16(data, pos)?;
+    let latches = get_u8(data, pos)?;
+    let timer = load_jy_timer(data, pos)?;
+    let calc = load_jy_calc(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let outer = get_u8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Jy { kind, regs, high, latches, timer, calc, mode, outer, mmc3 })
+}
+
+fn load_vrcclone_kind(data: &[u8], pos: &mut usize) -> Result<VrcCloneKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_vrcclone_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(VrcCloneKind::M183),
+        1 => Ok(VrcCloneKind::M252),
+        2 => Ok(VrcCloneKind::M253),
+        3 => Ok(VrcCloneKind::M266),
+        4 => Ok(VrcCloneKind::M298),
+        5 => Ok(VrcCloneKind::M308),
+        6 => Ok(VrcCloneKind::M384),
+        7 => Ok(VrcCloneKind::M398),
+        8 => Ok(VrcCloneKind::M447),
+        9 => Ok(VrcCloneKind::M448),
+        10 => Ok(VrcCloneKind::M450),
+        11 => Ok(VrcCloneKind::M520),
+        12 => Ok(VrcCloneKind::M525),
+        13 => Ok(VrcCloneKind::M528),
+        14 => Ok(VrcCloneKind::M542),
+        15 => Ok(VrcCloneKind::M544),
+        16 => Ok(VrcCloneKind::M362),
+        17 => Ok(VrcCloneKind::M529),
+        18 => Ok(VrcCloneKind::M272),
+        19 => Ok(VrcCloneKind::M273),
+        20 => Ok(VrcCloneKind::M524),
+        21 => Ok(VrcCloneKind::M527),
+        22 => Ok(VrcCloneKind::M530),
+        23 => Ok(VrcCloneKind::M222),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_vrcclone(data: &[u8], pos: &mut usize) -> Result<VrcClone, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_vrcclone «data».now pos.old pos.new result }*/
+{
+    let kind = load_vrcclone_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let place = get_u8(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let vrc = load_vrc24(data, pos)?;
+    Ok(VrcClone { kind, vrc, regs, place, count })
+}
+
+fn load_mmc3clone(data: &[u8], pos: &mut usize) -> Result<Mmc3Clone, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3clone «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3clone_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let place = get_u8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Clone { kind, mmc3, regs, place })
+}
+
+fn load_mmc3ext_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3ExtKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3ext_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3ExtKind::M176),
+        1 => Ok(Mmc3ExtKind::M268),
+        2 => Ok(Mmc3ExtKind::M523),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3ext(data: &[u8], pos: &mut usize) -> Result<Mmc3Ext, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3ext «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3ext_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let banks = get_bytes16(data, pos)?;
+    let place = get_u8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Ext { kind, mmc3, regs, banks, place })
+}
+
+fn load_counted_kind(data: &[u8], pos: &mut usize) -> Result<CountedKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_counted_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(CountedKind::M83),
+        1 => Ok(CountedKind::M91),
+        2 => Ok(CountedKind::M117),
+        3 => Ok(CountedKind::M168),
+        4 => Ok(CountedKind::M264),
+        5 => Ok(CountedKind::M359),
+        6 => Ok(CountedKind::M471),
+        7 => Ok(CountedKind::M526),
+        8 => Ok(CountedKind::M540),
+        9 => Ok(CountedKind::M104),
+        10 => Ok(CountedKind::M328),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_counted(data: &[u8], pos: &mut usize) -> Result<Counted, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_counted «data».now pos.old pos.new result }*/
+{
+    let kind = load_counted_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let banks = get_bytes16(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let step = get_u8(data, pos)?;
+    let on = get_bool(data, pos)?;
+    let line = get_bool(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Counted { kind, mmc3, regs, banks, count, step, on, line })
+}
+
+fn load_autochr_kind(data: &[u8], pos: &mut usize) -> Result<AutoChrKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_autochr_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(AutoChrKind::M162),
+        1 => Ok(AutoChrKind::M163),
+        2 => Ok(AutoChrKind::M164),
+        3 => Ok(AutoChrKind::M497),
+        4 => Ok(AutoChrKind::M514),
+        5 => Ok(AutoChrKind::M518),
+        6 => Ok(AutoChrKind::M558),
+        7 => Ok(AutoChrKind::M257),
+        8 => Ok(AutoChrKind::M371),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_autochr(data: &[u8], pos: &mut usize) -> Result<AutoChr, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_autochr «data».now pos.old pos.new result }*/
+{
+    let kind = load_autochr_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let seen = get_u8(data, pos)?;
+    let high = get_bool(data, pos)?;
+    Ok(AutoChr { kind, regs, seen, high })
+}
+
+fn load_mmc1multi_kind(data: &[u8], pos: &mut usize) -> Result<Mmc1MultiKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc1multi_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc1MultiKind::M1Fixed),
+        1 => Ok(Mmc1MultiKind::M1Wired),
+        2 => Ok(Mmc1MultiKind::M297),
+        3 => Ok(Mmc1MultiKind::M323),
+        4 => Ok(Mmc1MultiKind::M374),
+        5 => Ok(Mmc1MultiKind::M404),
+        6 => Ok(Mmc1MultiKind::M461),
+        7 => Ok(Mmc1MultiKind::M543),
+        8 => Ok(Mmc1MultiKind::M550),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc1multi(data: &[u8], pos: &mut usize) -> Result<Mmc1Multi, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc1multi «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc1multi_kind(data, pos)?;
+    let outer = get_u8(data, pos)?;
+    let latch = get_u8(data, pos)?;
+    let step = get_u8(data, pos)?;
+    let horizontal = get_bool(data, pos)?;
+    let mmc1 = load_mmc1(data, pos)?;
+    Ok(Mmc1Multi { kind, mmc1, outer, latch, step, horizontal })
+}
+
+fn load_lone_kind(data: &[u8], pos: &mut usize) -> Result<LoneKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_lone_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(LoneKind::M55),
+        1 => Ok(LoneKind::M233),
+        2 => Ok(LoneKind::M283),
+        3 => Ok(LoneKind::M331),
+        4 => Ok(LoneKind::M354),
+        5 => Ok(LoneKind::M354Wide),
+        6 => Ok(LoneKind::M360),
+        7 => Ok(LoneKind::M400),
+        8 => Ok(LoneKind::M452),
+        9 => Ok(LoneKind::M551),
+        10 => Ok(LoneKind::M553),
+        11 => Ok(LoneKind::M352),
+        12 => Ok(LoneKind::M433),
+        13 => Ok(LoneKind::M51),
+        14 => Ok(LoneKind::M51Pal),
+        15 => Ok(LoneKind::M474),
+        16 => Ok(LoneKind::M474Short),
+        17 => Ok(LoneKind::M418),
+        18 => Ok(LoneKind::M216),
+        19 => Ok(LoneKind::M244),
+        20 => Ok(LoneKind::M329),
+        21 => Ok(LoneKind::M515),
+        22 => Ok(LoneKind::M517),
+        23 => Ok(LoneKind::M53),
+        24 => Ok(LoneKind::M170),
+        25 => Ok(LoneKind::M175),
+        26 => Ok(LoneKind::M204),
+        27 => Ok(LoneKind::M428),
+        28 => Ok(LoneKind::M500),
+        29 => Ok(LoneKind::M501),
+        30 => Ok(LoneKind::M502),
+        31 => Ok(LoneKind::M99),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_lone(data: &[u8], pos: &mut usize) -> Result<Lone, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_lone «data».now pos.old pos.new result }*/
+{
+    let kind = load_lone_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let a12 = get_bool(data, pos)?;
+    Ok(Lone { kind, regs, a12 })
+}
+
+fn load_multichip_kind(data: &[u8], pos: &mut usize) -> Result<MultiChipKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_multichip_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(MultiChipKind::M14),
+        1 => Ok(MultiChipKind::M116),
+        2 => Ok(MultiChipKind::M351),
+        3 => Ok(MultiChipKind::M556),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_multichip(data: &[u8], pos: &mut usize) -> Result<MultiChip, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_multichip «data».now pos.old pos.new result }*/
+{
+    let kind = load_multichip_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let mmc1 = load_mmc1(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    let vrc = load_vrc24(data, pos)?;
+    Ok(MultiChip { kind, mmc1, mmc3, vrc, regs })
+}
+
+fn load_mmc3vram_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3VramKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3vram_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3VramKind::M269),
+        1 => Ok(Mmc3VramKind::M356),
+        2 => Ok(Mmc3VramKind::M512),
+        3 => Ok(Mmc3VramKind::M555),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3vram(data: &[u8], pos: &mut usize) -> Result<Mmc3Vram, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3vram «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3vram_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Vram { kind, mmc3, regs })
+}
+
+fn load_mmc3chip_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3ChipKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3chip_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3ChipKind::M406),
+        1 => Ok(Mmc3ChipKind::M406Swapped),
+        2 => Ok(Mmc3ChipKind::M451),
+        3 => Ok(Mmc3ChipKind::M594),
+        4 => Ok(Mmc3ChipKind::M292),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3chip(data: &[u8], pos: &mut usize) -> Result<Mmc3Chip, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3chip «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3chip_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let timer = get_u32(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3Chip { kind, mmc3, regs, timer, count })
+}
+
+fn load_vrc5(data: &[u8], pos: &mut usize) -> Result<Vrc5, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_vrc5 «data».now pos.old pos.new result }*/
+{
+    let regs = get_bytes16(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_on = get_bool(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    let phase = get_u8(data, pos)?;
+    let last = get_u16(data, pos)?;
+    let bank = get_u8(data, pos)?;
+    Ok(Vrc5 { regs, irq_count, irq_on, irq_pending, phase, last, bank })
+}
+
+fn load_tilebank_kind(data: &[u8], pos: &mut usize) -> Result<TilebankKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_tilebank_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(TilebankKind::M284),
+        1 => Ok(TilebankKind::M495),
+        2 => Ok(TilebankKind::M560),
+        3 => Ok(TilebankKind::M560Subor),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_tilebank(data: &[u8], pos: &mut usize) -> Result<Tilebank, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_tilebank «data».now pos.old pos.new result }*/
+{
+    let kind = load_tilebank_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let low_fd = get_bool(data, pos)?;
+    let high_fd = get_bool(data, pos)?;
+    let latch = get_u8(data, pos)?;
+    let bus = get_u8(data, pos)?;
+    let last = get_u16(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_on = get_bool(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    let fill = get_u16(data, pos)?;
+    let left = get_u16(data, pos)?;
+    let first = Queue { fill, left };
+    let fill = get_u16(data, pos)?;
+    let left = get_u16(data, pos)?;
+    let second = Queue { fill, left };
+    Ok(Tilebank { kind, regs, low_fd, high_fd, latch, bus, last, irq_count, irq_on, irq_pending, first, second })
+}
+
+fn load_pic(data: &[u8], pos: &mut usize) -> Result<Pic, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_pic «data».now pos.old pos.new result }*/
+{
+    let low = get_bytes16(data, pos)?;
+    let high = get_bytes16(data, pos)?;
+    let w = get_u8(data, pos)?;
+    let pc = get_u16(data, pos)?;
+    let newer = get_u16(data, pos)?;
+    let older = get_u16(data, pos)?;
+    let tris_a = get_u8(data, pos)?;
+    let tris_b = get_u8(data, pos)?;
+    let bus = get_u16(data, pos)?;
+    let seen = get_u16(data, pos)?;
+    let phase = get_u8(data, pos)?;
+    let idle = get_bool(data, pos)?;
+    Ok(Pic { low, high, w, pc, newer, older, tris_a, tris_b, bus, seen, phase, idle })
+}
+
+fn load_copier_kind(data: &[u8], pos: &mut usize) -> Result<CopierKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_copier_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(CopierKind::Magic),
+        1 => Ok(CopierKind::Magic4m),
+        2 => Ok(CopierKind::Super),
+        3 => Ok(CopierKind::Bung),
+        4 => Ok(CopierKind::Venus),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_copier(data: &[u8], pos: &mut usize) -> Result<Copier, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_copier «data».now pos.old pos.new result }*/
+{
+    let kind = load_copier_kind(data, pos)?;
+    let mode = get_u8(data, pos)?;
+    let wide = get_u8(data, pos)?;
+    let latch = get_u8(data, pos)?;
+    let chr8 = get_u8(data, pos)?;
+    let setup = get_u8(data, pos)?;
+    let prg = get_bytes4(data, pos)?;
+    let chr = get_bytes12(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let target = get_u16(data, pos)?;
+    let irq_on = get_bool(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    let line = get_bool(data, pos)?;
+    let page = get_u8(data, pos)?;
+    let low_fe = get_bool(data, pos)?;
+    let high_fe = get_bool(data, pos)?;
+    let fds_on = get_bool(data, pos)?;
+    let fds_pending = get_bool(data, pos)?;
+    let fds_count = get_u16(data, pos)?;
+    let start = get_u16(data, pos)?;
+    let boot = get_u8(data, pos)?;
+    Ok(Copier {
+        kind, mode, wide, latch, chr8, setup, prg, chr, count, target, irq_on, irq_pending,
+        line, page, low_fe, high_fe, fds_on, fds_pending, fds_count, start, boot,
+    })
+}
+
+fn load_coolgirl(data: &[u8], pos: &mut usize) -> Result<CoolGirl, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_coolgirl «data».now pos.old pos.new result }*/
+{
+    let regs = get_bytes64(data, pos)?;
+    let irqs = get_bytes64(data, pos)?;
+    let lines = get_bytes64(data, pos)?;
+    Ok(CoolGirl { regs, irqs, lines })
+}
+
+fn load_ramcart(data: &[u8], pos: &mut usize) -> Result<RamCart, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_ramcart «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(RamCart::Copier(load_copier(data, pos)?)),
+        1 => Ok(RamCart::CoolGirl(load_coolgirl(data, pos)?)),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_fds_envelope(data: &[u8], pos: &mut usize) -> Result<FdsEnvelope, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fds_envelope «data».now pos.old pos.new result }*/
+{
+    let control = get_u8(data, pos)?;
+    let part = get_u16(data, pos)?;
+    let step = get_u8(data, pos)?;
+    let gain = get_u8(data, pos)?;
+    Ok(FdsEnvelope {
+        control, part, step, gain,
+    })
+}
+
+fn load_fds_sound_state(data: &[u8], pos: &mut usize) -> Result<FdsSound, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fds_sound_state «data».now pos.old pos.new result }*/
+{
+    let low = get_u8(data, pos)?;
+    let high = get_u8(data, pos)?;
+    let bend_low = get_u8(data, pos)?;
+    let bend_high = get_u8(data, pos)?;
+    let master = get_u8(data, pos)?;
+    let speed = get_u8(data, pos)?;
+    let loud = get_u8(data, pos)?;
+    let sample = get_u8(data, pos)?;
+    let counter = get_u8(data, pos)?;
+    let cycle = get_u8(data, pos)?;
+    let wave_at = get_u32(data, pos)?;
+    let table_at = get_u32(data, pos)?;
+    let volume = load_fds_envelope(data, pos)?;
+    let bend = load_fds_envelope(data, pos)?;
+    Ok(FdsSound {
+        low, high, bend_low, bend_high, master, speed, loud, sample, counter, cycle, wave_at,
+        table_at, volume, bend,
+    })
+}
+
+fn load_fds_link(data: &[u8], pos: &mut usize) -> Result<FdsLink, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fds_link «data».now pos.old pos.new result }*/
+{
+    let out = get_u8(data, pos)?;
+    let got = get_u8(data, pos)?;
+    let flag = get_bool(data, pos)?;
+    let shifter = get_u8(data, pos)?;
+    let bits = get_u8(data, pos)?;
+    let marked = get_bool(data, pos)?;
+    let sends_crc = get_bool(data, pos)?;
+    let crc = get_u16(data, pos)?;
+    let thirds = get_u8(data, pos)?;
+    Ok(FdsLink {
+        out, got, flag, shifter, bits, marked, sends_crc, crc, thirds,
+    })
+}
+
+fn load_fds_drive(data: &[u8], pos: &mut usize) -> Result<FdsDrive, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fds_drive «data».now pos.old pos.new result }*/
+{
+    let side = get_u8(data, pos)?;
+    let head = get_u8(data, pos)?;
+    let wait = get_u32(data, pos)?;
+    let place = get_u32(data, pos)?;
+    Ok(FdsDrive {
+        side, head, wait, place,
+    })
+}
+
+fn load_fds(data: &[u8], pos: &mut usize) -> Result<Fds, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_fds «data».now pos.old pos.new result }*/
+{
+    let reload = get_u16(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let timer_on = get_bool(data, pos)?;
+    let timer_repeats = get_bool(data, pos)?;
+    let timer_irq = get_bool(data, pos)?;
+    let enable = get_u8(data, pos)?;
+    let control = get_u8(data, pos)?;
+    let ext = get_u8(data, pos)?;
+    let row = get_u8(data, pos)?;
+    let watch = get_u16(data, pos)?;
+    let watch_irq = get_bool(data, pos)?;
+    let used_ram = get_bool(data, pos)?;
+    let link = load_fds_link(data, pos)?;
+    let drive = load_fds_drive(data, pos)?;
+    let sound = load_fds_sound_state(data, pos)?;
+    Ok(Fds {
+        reload, count, timer_on, timer_repeats, timer_irq, enable, control, ext, row, watch,
+        watch_irq, used_ram, link, drive, sound,
+    })
+}
+
+fn late_exp_latch_kind(tag: u8) -> Option<ExpLatchKind>
+/*    ensures codec { result ≡ specs.exp_latch_late_kind tag }*/
+{
+    match tag {
+        27 => Some(ExpLatchKind::M585),
+        28 => Some(ExpLatchKind::M586),
+        29 => Some(ExpLatchKind::M589),
+        30 => Some(ExpLatchKind::M590),
+        31 => Some(ExpLatchKind::M591),
+        32 => Some(ExpLatchKind::M592),
+        33 => Some(ExpLatchKind::M592Wide),
+        34 => Some(ExpLatchKind::M599),
+        35 => Some(ExpLatchKind::M603),
+        36 => Some(ExpLatchKind::M606),
+        37 => Some(ExpLatchKind::M607),
+        38 => Some(ExpLatchKind::M608),
+        39 => Some(ExpLatchKind::M610),
+        40 => Some(ExpLatchKind::M611),
+        41 => Some(ExpLatchKind::M612),
+        42 => Some(ExpLatchKind::M619),
+        43 => Some(ExpLatchKind::M622),
+        44 => Some(ExpLatchKind::M623),
+        45 => Some(ExpLatchKind::M624),
+        46 => Some(ExpLatchKind::M625),
+        47 => Some(ExpLatchKind::M626),
+        48 => Some(ExpLatchKind::M627),
+        49 => Some(ExpLatchKind::M628),
+        50 => Some(ExpLatchKind::M632),
+        51 => Some(ExpLatchKind::M633),
+        52 => Some(ExpLatchKind::M634),
+        53 => Some(ExpLatchKind::M639),
+        _ => None,
+    }
+}
+
+fn load_exp_latch_kind(data: &[u8], pos: &mut usize) -> Result<ExpLatchKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_latch_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpLatchKind::M459),
+        1 => Ok(ExpLatchKind::M462),
+        2 => Ok(ExpLatchKind::M463),
+        3 => Ok(ExpLatchKind::M464),
+        4 => Ok(ExpLatchKind::M465),
+        5 => Ok(ExpLatchKind::M466),
+        6 => Ok(ExpLatchKind::M476),
+        7 => Ok(ExpLatchKind::M477),
+        8 => Ok(ExpLatchKind::M482),
+        9 => Ok(ExpLatchKind::M485),
+        10 => Ok(ExpLatchKind::M488),
+        11 => Ok(ExpLatchKind::M489),
+        12 => Ok(ExpLatchKind::M491),
+        13 => Ok(ExpLatchKind::M492),
+        14 => Ok(ExpLatchKind::M494),
+        15 => Ok(ExpLatchKind::M564),
+        16 => Ok(ExpLatchKind::M573),
+        17 => Ok(ExpLatchKind::M574),
+        18 => Ok(ExpLatchKind::M575),
+        19 => Ok(ExpLatchKind::M576),
+        20 => Ok(ExpLatchKind::M577),
+        21 => Ok(ExpLatchKind::M579),
+        22 => Ok(ExpLatchKind::M580),
+        23 => Ok(ExpLatchKind::M581),
+        24 => Ok(ExpLatchKind::M582),
+        25 => Ok(ExpLatchKind::M583),
+        26 => Ok(ExpLatchKind::M584),
+        _ => match late_exp_latch_kind(tag) {
+            Some(kind) => Ok(kind),
+            None => Err(CartStateError::InvalidEnumTag(tag)),
+        },
+    }
+}
+
+fn load_exp_latch(data: &[u8], pos: &mut usize) -> Result<ExpLatch, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_latch «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_latch_kind(data, pos)?;
+    let lines = get_u16(data, pos)?;
+    let value = get_u8(data, pos)?;
+    let regs = get_bytes4(data, pos)?;
+    Ok(ExpLatch { kind, lines, value, regs })
+}
+
+fn load_exp_mmc3_kind(data: &[u8], pos: &mut usize) -> Result<ExpMmc3Kind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_mmc3_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpMmc3Kind::M475),
+        1 => Ok(ExpMmc3Kind::M478),
+        2 => Ok(ExpMmc3Kind::M480),
+        3 => Ok(ExpMmc3Kind::M480One),
+        4 => Ok(ExpMmc3Kind::M480Two),
+        5 => Ok(ExpMmc3Kind::M484),
+        6 => Ok(ExpMmc3Kind::M490),
+        7 => Ok(ExpMmc3Kind::M503),
+        8 => Ok(ExpMmc3Kind::M504),
+        9 => Ok(ExpMmc3Kind::M505),
+        10 => Ok(ExpMmc3Kind::M506),
+        11 => Ok(ExpMmc3Kind::M507),
+        12 => Ok(ExpMmc3Kind::M508),
+        13 => Ok(ExpMmc3Kind::M509),
+        14 => Ok(ExpMmc3Kind::M510),
+        15 => Ok(ExpMmc3Kind::M511),
+        16 => Ok(ExpMmc3Kind::M511One),
+        17 => Ok(ExpMmc3Kind::M566),
+        18 => Ok(ExpMmc3Kind::M567),
+        19 => Ok(ExpMmc3Kind::M568),
+        20 => Ok(ExpMmc3Kind::M568One),
+        21 => Ok(ExpMmc3Kind::M569),
+        22 => Ok(ExpMmc3Kind::M572),
+        23 => Ok(ExpMmc3Kind::M578),
+        24 => Ok(ExpMmc3Kind::M596),
+        25 => Ok(ExpMmc3Kind::M597),
+        26 => Ok(ExpMmc3Kind::M616),
+        27 => Ok(ExpMmc3Kind::M618),
+        28 => Ok(ExpMmc3Kind::M618One),
+        29 => Ok(ExpMmc3Kind::M618Two),
+        30 => Ok(ExpMmc3Kind::M620),
+        31 => Ok(ExpMmc3Kind::M629),
+        32 => Ok(ExpMmc3Kind::M630),
+        33 => Ok(ExpMmc3Kind::M631),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_mmc3(data: &[u8], pos: &mut usize) -> Result<ExpMmc3, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_mmc3 «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_mmc3_kind(data, pos)?;
+    let regs = get_bytes4(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(ExpMmc3 { kind, mmc3, regs })
+}
+
+fn load_exp_regs_kind(data: &[u8], pos: &mut usize) -> Result<ExpRegsKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_regs_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpRegsKind::M181),
+        1 => Ok(ExpRegsKind::M239),
+        2 => Ok(ExpRegsKind::M343),
+        3 => Ok(ExpRegsKind::M343One),
+        4 => Ok(ExpRegsKind::M486),
+        5 => Ok(ExpRegsKind::M557),
+        6 => Ok(ExpRegsKind::M587),
+        7 => Ok(ExpRegsKind::M588),
+        8 => Ok(ExpRegsKind::M598),
+        9 => Ok(ExpRegsKind::M605),
+        10 => Ok(ExpRegsKind::M609),
+        11 => Ok(ExpRegsKind::M614),
+        12 => Ok(ExpRegsKind::M615),
+        13 => Ok(ExpRegsKind::M640),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_regs(data: &[u8], pos: &mut usize) -> Result<ExpRegs, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_regs «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_regs_kind(data, pos)?;
+    let index = get_u8(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    Ok(ExpRegs { kind, index, regs })
+}
+
+fn load_exp_mmc1_kind(data: &[u8], pos: &mut usize) -> Result<ExpMmc1Kind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_mmc1_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpMmc1Kind::M483),
+        1 => Ok(ExpMmc1Kind::M498),
+        2 => Ok(ExpMmc1Kind::M499),
+        3 => Ok(ExpMmc1Kind::M546),
+        4 => Ok(ExpMmc1Kind::M613),
+        5 => Ok(ExpMmc1Kind::M621),
+        6 => Ok(ExpMmc1Kind::M637),
+        7 => Ok(ExpMmc1Kind::M638),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_mmc1(data: &[u8], pos: &mut usize) -> Result<ExpMmc1, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_mmc1 «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_mmc1_kind(data, pos)?;
+    let outer = get_u8(data, pos)?;
+    let latch = get_u8(data, pos)?;
+    let mmc1 = load_mmc1(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(ExpMmc1 { kind, mmc1, mmc3, outer, latch })
+}
+
+fn load_exp_vrc_kind(data: &[u8], pos: &mut usize) -> Result<ExpVrcKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_vrc_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpVrcKind::M559),
+        1 => Ok(ExpVrcKind::M563),
+        2 => Ok(ExpVrcKind::M563One),
+        3 => Ok(ExpVrcKind::M565),
+        4 => Ok(ExpVrcKind::M570),
+        5 => Ok(ExpVrcKind::M571),
+        6 => Ok(ExpVrcKind::M571One),
+        7 => Ok(ExpVrcKind::M571Two),
+        8 => Ok(ExpVrcKind::M617),
+        9 => Ok(ExpVrcKind::M617One),
+        10 => Ok(ExpVrcKind::M635),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_vrc(data: &[u8], pos: &mut usize) -> Result<ExpVrc, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_vrc «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_vrc_kind(data, pos)?;
+    let outer = get_u8(data, pos)?;
+    let tables = get_bytes4(data, pos)?;
+    let on = get_bool(data, pos)?;
+    let pending = get_bool(data, pos)?;
+    let a12 = get_bool(data, pos)?;
+    let ticks = get_u8(data, pos)?;
+    let count = get_u8(data, pos)?;
+    let vrc = load_vrc24(data, pos)?;
+    Ok(ExpVrc { kind, vrc, outer, tables, on, pending, a12, ticks, count })
+}
+
+fn load_exp_lone_kind(data: &[u8], pos: &mut usize) -> Result<ExpLoneKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_lone_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpLoneKind::M84),
+        1 => Ok(ExpLoneKind::M100),
+        2 => Ok(ExpLoneKind::M186),
+        3 => Ok(ExpLoneKind::M413),
+        4 => Ok(ExpLoneKind::M171),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_lone(data: &[u8], pos: &mut usize) -> Result<ExpLone, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_lone «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_lone_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let pointer = get_u32(data, pos)?;
+    let chip = load_mmc3(data, pos)?;
+    Ok(ExpLone { kind, regs, chip, pointer })
+}
+
+fn load_guise(data: &[u8], pos: &mut usize) -> Result<Guise, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_guise «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Guise::Menu),
+        1 => Ok(Guise::Uxrom),
+        2 => Ok(Guise::Bnrom),
+        3 => Ok(Guise::Cnrom),
+        4 => Ok(Guise::Konami),
+        5 => Ok(Guise::Axrom),
+        6 => Ok(Guise::Gnrom),
+        7 => Ok(Guise::M152),
+        8 => Ok(Guise::Unrom512),
+        9 => Ok(Guise::If12),
+        10 => Ok(Guise::Lf36),
+        11 => Ok(Guise::Misc),
+        12 => Ok(Guise::Nanjing),
+        13 => Ok(Guise::Vrc1),
+        14 => Ok(Guise::Vrc3),
+        15 => Ok(Guise::Vrc6),
+        16 => Ok(Guise::Vrc6b),
+        17 => Ok(Guise::Vrc7),
+        18 => Ok(Guise::H3001),
+        19 => Ok(Guise::Sxrom),
+        20 => Ok(Guise::Surom),
+        21 => Ok(Guise::Txrom),
+        22 => Ok(Guise::Hkrom),
+        23 => Ok(Guise::Txsrom),
+        24 => Ok(Guise::M189),
+        25 => Ok(Guise::Qj),
+        26 => Ok(Guise::Tc3294),
+        27 => Ok(Guise::Vrc2a),
+        28 => Ok(Guise::Vrc2b),
+        29 => Ok(Guise::Vrc2c),
+        30 => Ok(Guise::Vrc4a),
+        31 => Ok(Guise::Vrc4b),
+        32 => Ok(Guise::Vrc4e),
+        33 => Ok(Guise::Pxrom),
+        34 => Ok(Guise::Fxrom),
+        35 => Ok(Guise::Fme7),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_chip(data: &[u8], pos: &mut usize) -> Result<Chip, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_chip «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Chip::Plain),
+        1 => Ok(Chip::Timer(load_vrc24(data, pos)?)),
+        2 => Ok(Chip::Mmc1(load_mmc1(data, pos)?)),
+        3 => Ok(Chip::Mmc3(load_mmc3(data, pos)?)),
+        4 => Ok(Chip::Vrc(load_vrc24(data, pos)?)),
+        5 => Ok(Chip::Mmc24(load_mmc24(data, pos)?)),
+        6 => Ok(Chip::Fme7(load_fme7(data, pos)?)),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_guised(data: &[u8], pos: &mut usize) -> Result<Guised, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_guised «data».now pos.old pos.new result }*/
+{
+    let guise = load_guise(data, pos)?;
+    let chip = load_chip(data, pos)?;
+    let own = get_bytes16(data, pos)?;
+    let count = get_u16(data, pos)?;
+    let pending = get_bool(data, pos)?;
+    Ok(Guised { guise, chip, own, count, pending })
+}
+
+fn load_exp_host_kind(data: &[u8], pos: &mut usize) -> Result<ExpHostKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_host_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpHostKind::M446),
+        1 => Ok(ExpHostKind::M468),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_host(data: &[u8], pos: &mut usize) -> Result<ExpHost, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_host «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_host_kind(data, pos)?;
+    let submapper = get_u8(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let kept = get_bytes16(data, pos)?;
+    let inside = load_guised(data, pos)?;
+    Ok(ExpHost { kind, submapper, regs, kept, inside })
+}
+
+fn load_exp_onebus_kind(data: &[u8], pos: &mut usize) -> Result<ExpOneBusKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_onebus_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(ExpOneBusKind::M256),
+        1 => Ok(ExpOneBusKind::M270),
+        2 => Ok(ExpOneBusKind::M408),
+        3 => Ok(ExpOneBusKind::M436),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_exp_onebus(data: &[u8], pos: &mut usize) -> Result<ExpOneBus, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp_onebus «data».now pos.old pos.new result }*/
+{
+    let kind = load_exp_onebus_kind(data, pos)?;
+    let submapper = get_u8(data, pos)?;
+    let cpu = get_bytes64(data, pos)?;
+    let ppu = get_bytes16(data, pos)?;
+    let own = get_bytes16(data, pos)?;
+    let seen = get_u16(data, pos)?;
+    let same = get_u8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(ExpOneBus { kind, submapper, cpu, ppu, own, seen, same, mmc3 })
+}
+
+fn load_exp(data: &[u8], pos: &mut usize) -> Result<Exp, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_exp «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Exp::Latch(load_exp_latch(data, pos)?)),
+        1 => Ok(Exp::Mmc3(load_exp_mmc3(data, pos)?)),
+        2 => Ok(Exp::Regs(load_exp_regs(data, pos)?)),
+        3 => Ok(Exp::Mmc1(load_exp_mmc1(data, pos)?)),
+        4 => Ok(Exp::Vrc(load_exp_vrc(data, pos)?)),
+        5 => Ok(Exp::Lone(load_exp_lone(data, pos)?)),
+        6 => Ok(Exp::Host(load_exp_host(data, pos)?)),
+        7 => Ok(Exp::OneBus(load_exp_onebus(data, pos)?)),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3x_kind(data: &[u8], pos: &mut usize) -> Result<Mmc3xKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3x_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(Mmc3xKind::M37),
+        1 => Ok(Mmc3xKind::M44),
+        2 => Ok(Mmc3xKind::M45),
+        3 => Ok(Mmc3xKind::M47),
+        4 => Ok(Mmc3xKind::M49),
+        5 => Ok(Mmc3xKind::M52),
+        6 => Ok(Mmc3xKind::M52Ram),
+        7 => Ok(Mmc3xKind::M52Wide),
+        8 => Ok(Mmc3xKind::M74),
+        9 => Ok(Mmc3xKind::M114),
+        10 => Ok(Mmc3xKind::M114Other),
+        11 => Ok(Mmc3xKind::M115),
+        12 => Ok(Mmc3xKind::M119),
+        13 => Ok(Mmc3xKind::M123),
+        14 => Ok(Mmc3xKind::M187),
+        15 => Ok(Mmc3xKind::M189),
+        16 => Ok(Mmc3xKind::M191),
+        17 => Ok(Mmc3xKind::M191Outer),
+        18 => Ok(Mmc3xKind::M192),
+        19 => Ok(Mmc3xKind::M194),
+        20 => Ok(Mmc3xKind::M196),
+        21 => Ok(Mmc3xKind::M196A1),
+        22 => Ok(Mmc3xKind::M196A2),
+        23 => Ok(Mmc3xKind::M196Bank),
+        24 => Ok(Mmc3xKind::M197),
+        25 => Ok(Mmc3xKind::M197High),
+        26 => Ok(Mmc3xKind::M197Split),
+        27 => Ok(Mmc3xKind::M197Outer),
+        28 => Ok(Mmc3xKind::M205),
+        29 => Ok(Mmc3xKind::M245),
+        30 => Ok(Mmc3xKind::M250),
+        31 => Ok(Mmc3xKind::M254),
+        32 => Ok(Mmc3xKind::M262),
+        33 => Ok(Mmc3xKind::M367),
+        34 => Ok(Mmc3xKind::M410),
+        35 => Ok(Mmc3xKind::M472),
+        36 => Ok(Mmc3xKind::M473),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_mmc3x(data: &[u8], pos: &mut usize) -> Result<Mmc3x, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_mmc3x «data».now pos.old pos.new result }*/
+{
+    let kind = load_mmc3x_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    let mmc3 = load_mmc3(data, pos)?;
+    Ok(Mmc3x { kind, mmc3, regs })
+}
+
+fn load_event(data: &[u8], pos: &mut usize) -> Result<Event, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_event «data».now pos.old pos.new result }*/
+{
+    let mmc1 = load_mmc1(data, pos)?;
+    let unlocked = get_bool(data, pos)?;
+    let held = get_bool(data, pos)?;
+    let timer = get_u32(data, pos)?;
+    let switches = get_u8(data, pos)?;
+    Ok(Event { mmc1, unlocked, held, timer, switches })
+}
+
+fn load_disk_kind(data: &[u8], pos: &mut usize) -> Result<DiskKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_disk_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(DiskKind::M40),
+        1 => Ok(DiskKind::M40Multi),
+        2 => Ok(DiskKind::M42),
+        3 => Ok(DiskKind::M43),
+        4 => Ok(DiskKind::M50),
+        5 => Ok(DiskKind::M56),
+        6 => Ok(DiskKind::M103),
+        7 => Ok(DiskKind::M106),
+        8 => Ok(DiskKind::M108High),
+        9 => Ok(DiskKind::M108Both),
+        10 => Ok(DiskKind::M108Prg),
+        11 => Ok(DiskKind::M108Chr),
+        12 => Ok(DiskKind::M120),
+        13 => Ok(DiskKind::M125),
+        14 => Ok(DiskKind::M142),
+        15 => Ok(DiskKind::M302),
+        16 => Ok(DiskKind::M304),
+        17 => Ok(DiskKind::M305),
+        18 => Ok(DiskKind::M306),
+        19 => Ok(DiskKind::M307),
+        20 => Ok(DiskKind::M309),
+        21 => Ok(DiskKind::M312),
+        22 => Ok(DiskKind::M346),
+        23 => Ok(DiskKind::M347),
+        24 => Ok(DiskKind::M357),
+        25 => Ok(DiskKind::M368),
+        26 => Ok(DiskKind::M415),
+        27 => Ok(DiskKind::M416),
+        28 => Ok(DiskKind::M522),
+        29 => Ok(DiskKind::M535),
+        30 => Ok(DiskKind::M538),
+        31 => Ok(DiskKind::M539),
+        32 => Ok(DiskKind::M548),
+        33 => Ok(DiskKind::M554),
+        34 => Ok(DiskKind::M303),
+        35 => Ok(DiskKind::M549),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_disk(data: &[u8], pos: &mut usize) -> Result<Disk, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_disk «data».now pos.old pos.new result }*/
+{
+    let kind = load_disk_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    let irq_on = get_bool(data, pos)?;
+    let irq_count = get_u16(data, pos)?;
+    let irq_pending = get_bool(data, pos)?;
+    Ok(Disk { kind, regs, irq_on, irq_count, irq_pending })
+}
+
+fn load_menu_kind(data: &[u8], pos: &mut usize) -> Result<MenuKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_menu_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(MenuKind::M29),
+        1 => Ok(MenuKind::M63),
+        2 => Ok(MenuKind::M63Small),
+        3 => Ok(MenuKind::M81),
+        4 => Ok(MenuKind::M174),
+        5 => Ok(MenuKind::M235),
+        6 => Ok(MenuKind::M261),
+        7 => Ok(MenuKind::M265),
+        8 => Ok(MenuKind::M271),
+        9 => Ok(MenuKind::M285),
+        10 => Ok(MenuKind::M285Jy),
+        11 => Ok(MenuKind::M288),
+        12 => Ok(MenuKind::M299),
+        13 => Ok(MenuKind::M300),
+        14 => Ok(MenuKind::M338),
+        15 => Ok(MenuKind::M340),
+        16 => Ok(MenuKind::M341),
+        17 => Ok(MenuKind::M349),
+        18 => Ok(MenuKind::M375),
+        19 => Ok(MenuKind::M378),
+        20 => Ok(MenuKind::M379),
+        21 => Ok(MenuKind::M380),
+        22 => Ok(MenuKind::M380Uorom),
+        23 => Ok(MenuKind::M381),
+        24 => Ok(MenuKind::M382),
+        25 => Ok(MenuKind::M385),
+        26 => Ok(MenuKind::M402),
+        27 => Ok(MenuKind::M409),
+        28 => Ok(MenuKind::M414),
+        29 => Ok(MenuKind::M429),
+        30 => Ok(MenuKind::M429Single),
+        31 => Ok(MenuKind::M429Conflict),
+        32 => Ok(MenuKind::M435),
+        33 => Ok(MenuKind::M438),
+        34 => Ok(MenuKind::M449),
+        35 => Ok(MenuKind::M453),
+        36 => Ok(MenuKind::M454),
+        37 => Ok(MenuKind::M481),
+        38 => Ok(MenuKind::M519),
+        39 => Ok(MenuKind::M541),
+        40 => Ok(MenuKind::M214),
+        41 => Ok(MenuKind::M217),
+        42 => Ok(MenuKind::M277),
+        43 => Ok(MenuKind::M279),
+        44 => Ok(MenuKind::M280),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_menu(data: &[u8], pos: &mut usize) -> Result<Menu, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_menu «data».now pos.old pos.new result }*/
+{
+    let kind = load_menu_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    Ok(Menu { kind, regs })
+}
+
+fn load_outer_kind(data: &[u8], pos: &mut usize) -> Result<OuterKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_outer_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(OuterKind::M31),
+        1 => Ok(OuterKind::M122),
+        2 => Ok(OuterKind::M166),
+        3 => Ok(OuterKind::M167),
+        4 => Ok(OuterKind::M236),
+        5 => Ok(OuterKind::M236Ram),
+        6 => Ok(OuterKind::M237),
+        7 => Ok(OuterKind::M274),
+        8 => Ok(OuterKind::M286),
+        9 => Ok(OuterKind::M289),
+        10 => Ok(OuterKind::M293),
+        11 => Ok(OuterKind::M294),
+        12 => Ok(OuterKind::M310),
+        13 => Ok(OuterKind::M314),
+        14 => Ok(OuterKind::M319),
+        15 => Ok(OuterKind::M320),
+        16 => Ok(OuterKind::M324),
+        17 => Ok(OuterKind::M332),
+        18 => Ok(OuterKind::M335),
+        19 => Ok(OuterKind::M336),
+        20 => Ok(OuterKind::M336Conflict),
+        21 => Ok(OuterKind::M336Low),
+        22 => Ok(OuterKind::M337),
+        23 => Ok(OuterKind::M350),
+        24 => Ok(OuterKind::M389),
+        25 => Ok(OuterKind::M396),
+        26 => Ok(OuterKind::M396Jy),
+        27 => Ok(OuterKind::M396Gn),
+        28 => Ok(OuterKind::M396Low),
+        29 => Ok(OuterKind::M403),
+        30 => Ok(OuterKind::M434),
+        31 => Ok(OuterKind::M437),
+        32 => Ok(OuterKind::M439),
+        33 => Ok(OuterKind::M470),
+        34 => Ok(OuterKind::M487),
+        35 => Ok(OuterKind::M493),
+        36 => Ok(OuterKind::M521),
+        37 => Ok(OuterKind::M533),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_outer(data: &[u8], pos: &mut usize) -> Result<Outer, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_outer «data».now pos.old pos.new result }*/
+{
+    let kind = load_outer_kind(data, pos)?;
+    let regs = get_bytes16(data, pos)?;
+    Ok(Outer { kind, regs })
+}
+
+fn load_multi_kind(data: &[u8], pos: &mut usize) -> Result<MultiKind, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_multi_kind «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(MultiKind::M15),
+        1 => Ok(MultiKind::M15Open),
+        2 => Ok(MultiKind::M41),
+        3 => Ok(MultiKind::M46),
+        4 => Ok(MultiKind::M57),
+        5 => Ok(MultiKind::M58),
+        6 => Ok(MultiKind::M59),
+        7 => Ok(MultiKind::M61),
+        8 => Ok(MultiKind::M61Wide),
+        9 => Ok(MultiKind::M62),
+        10 => Ok(MultiKind::M143),
+        11 => Ok(MultiKind::M177),
+        12 => Ok(MultiKind::M178),
+        13 => Ok(MultiKind::M188),
+        14 => Ok(MultiKind::M200),
+        15 => Ok(MultiKind::M200Small),
+        16 => Ok(MultiKind::M201),
+        17 => Ok(MultiKind::M202),
+        18 => Ok(MultiKind::M203),
+        19 => Ok(MultiKind::M212),
+        20 => Ok(MultiKind::M221),
+        21 => Ok(MultiKind::M225),
+        22 => Ok(MultiKind::M226),
+        23 => Ok(MultiKind::M227),
+        24 => Ok(MultiKind::M227Open),
+        25 => Ok(MultiKind::M227Pads),
+        26 => Ok(MultiKind::M227Low),
+        27 => Ok(MultiKind::M228),
+        28 => Ok(MultiKind::M229),
+        29 => Ok(MultiKind::M231),
+        30 => Ok(MultiKind::M242),
+        31 => Ok(MultiKind::M242Open),
+        32 => Ok(MultiKind::M242Two),
+        33 => Ok(MultiKind::M290),
+        34 => Ok(MultiKind::M60),
+        35 => Ok(MultiKind::M230),
+        36 => Ok(MultiKind::M234),
+        _ => Err(CartStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn load_multi(data: &[u8], pos: &mut usize) -> Result<Multi, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.decode_multi «data».now pos.old pos.new result }*/
+{
+    let kind = load_multi_kind(data, pos)?;
+    let regs = get_bytes8(data, pos)?;
+    Ok(Multi { kind, regs })
+}
+
+fn load_board(data: &[u8], pos: &mut usize, expected: &Board) -> Result<Board, CartStateError>
+/*    requires in_bounds { pos.old ≤ length «data».now }*/
+/*    ensures keeps_bounds { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step (specs.decode_board expected.now) «data».now pos.old pos.new result }*/
+{
+    let tag = get_u8(data, pos)?;
+    let board = match tag {
+        0 => Board::Nrom,
+        1 => Board::Mmc1(load_mmc1(data, pos)?),
+        2 => {
+            let bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            Board::Uxrom(Uxrom { bank, bus_conflicts })
+        }
+        3 => {
+            let bank = get_u8(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            Board::Cnrom(Cnrom { bank, bus_conflicts })
+        }
+        4 => Board::Mmc3(load_mmc3(data, pos)?),
+        5 => {
+            let prg_bank = get_u8(data, pos)?;
+            let nametable_high = get_bool(data, pos)?;
+            let bus_conflicts = get_bool(data, pos)?;
+            if prg_bank > 7 {
+                return Err(CartStateError::InvalidValue);
+            }
+            Board::Axrom(Axrom { prg_bank, nametable_high, bus_conflicts })
+        }
+        6 | 7 | 8 | 9 | 10 | 11 => load_discrete(tag, data, pos)?,
+        12 => Board::Vrc24(load_vrc24(data, pos)?),
+        13 => Board::Fme7(load_fme7(data, pos)?),
+        14 => Board::Mmc24(load_mmc24(data, pos)?),
+        15 => Board::Action53(load_action53(data, pos)?),
+        16 => Board::Irem78(load_irem78(data, pos)?),
+        17 => Board::Txsrom(Txsrom { mmc3: load_mmc3(data, pos)? }),
+        18 => Board::Unrom180(load_unrom180(data, pos)?),
+        19 => Board::Mmc5(load_mmc5(data, pos)?),
+        20 => Board::Latch(load_latch(data, pos)?),
+        21 => Board::Paged(load_paged(data, pos)?),
+        22 => Board::Ntbank(load_ntbank(data, pos)?),
+        23 => Board::Fcg(load_fcg(data, pos)?),
+        24 => Board::Mmc3x(load_mmc3x(data, pos)?),
+        25 => Board::Multi(load_multi(data, pos)?),
+        26 => Board::Event(load_event(data, pos)?),
+        27 => Board::Disk(load_disk(data, pos)?),
+        28 => Board::Menu(load_menu(data, pos)?),
+        29 => Board::Outer(load_outer(data, pos)?),
+        30 => Board::Mmc3Multi(load_mmc3multi(data, pos)?),
+        31 => Board::Mmc3Port(load_mmc3port(data, pos)?),
+        32 => Board::Mmc3Clone(load_mmc3clone(data, pos)?),
+        33 => Board::Jy(load_jy(data, pos)?),
+        34 => Board::VrcClone(load_vrcclone(data, pos)?),
+        35 => Board::Mmc3Ext(load_mmc3ext(data, pos)?),
+        36 => Board::Counted(load_counted(data, pos)?),
+        37 => Board::AutoChr(load_autochr(data, pos)?),
+        38 => Board::Mmc1Multi(load_mmc1multi(data, pos)?),
+        39 => Board::Lone(load_lone(data, pos)?),
+        40 => Board::MultiChip(load_multichip(data, pos)?),
+        41 => Board::Mmc3Vram(load_mmc3vram(data, pos)?),
+        42 => Board::Mmc3Chip(load_mmc3chip(data, pos)?),
+        43 => Board::Vrc5(load_vrc5(data, pos)?),
+        44 => Board::Tilebank(load_tilebank(data, pos)?),
+        45 => Board::Pic(load_pic(data, pos)?),
+        46 => Board::RamCart(load_ramcart(data, pos)?),
+        47 => Board::Fds(load_fds(data, pos)?),
+        48 => Board::Exp(load_exp(data, pos)?),
+        _ => return Err(CartStateError::InvalidEnumTag(tag)),
+    };
+    if board_tag(expected) != board_tag(&board) {
+        return Err(CartStateError::MapperMismatch);
+    }
+    Ok(board)
+}
+
+/// Appends the canonical encoding of `cart`'s mutable state to `out`.
+pub fn save(cart: &Cart, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_cart cart.now }*/
+{
+    save_board(&cart.board, out);
+    put_u32(out, cart.prg_ram.len() as u32);
+    out.extend_from_slice(&cart.prg_ram);
+    put_u32(out, cart.chr_ram.len() as u32);
+    out.extend_from_slice(&cart.chr_ram);
+    put_u32(out, cart.vram.len() as u32);
+    out.extend_from_slice(&cart.vram);
+}
+
+/// Appends the search-key bytes for `cart` (identical to `save`).
+pub fn key(cart: &Cart, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_key cart.now }*/
+{
+    save(cart, out);
+}
+
+/// Reads and validates a `Cart` for `rom` from `data`.
+pub fn load(rom: Rom, data: &[u8]) -> Result<(Cart, usize), CartStateError>
+/*    ensures codec {
+        elim result [
+          Ok pair ↦
+            (pair.1 ≤ length «data».now)
+            × (specs.decode_cart_body pair.0.rom pair.0.board (length pair.0.prg_ram) (length pair.0.chr_ram) (length pair.0.vram) «data».now ≡ Ok (pair.0, drop pair.1 «data».now))
+        | Err _ ↦ ⊤
+        ]
+    }*/
+{
+    let template = match Cart::new(rom) {
+        Ok(c) => c,
+        Err(CartError::UnsupportedMapper(_)) => return Err(CartStateError::MapperMismatch),
+    };
+    let mut pos = 0;
+    let board = load_board(data, &mut pos, &template.board)?;
+    let prg_ram = get_ram(data, &mut pos, template.prg_ram.len())?;
+    let chr_ram = get_ram(data, &mut pos, template.chr_ram.len())?;
+    let vram = get_ram(data, &mut pos, template.vram.len())?;
+    let cart = Cart { rom: template.rom, board, prg_ram, chr_ram, vram };
+    Ok((cart, pos))
+}
+
+/// Appends the bytes of a board, which say which board it is and hold all of its registers.
+pub fn board_bytes(board: &Board, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_board board.now }*/
+/*    ensures roundtrip { specs.decode_board_raw (specs.encode_board board.now) ≡ Ok (board.now, []) }*/
+{
+    crate::valid::board(board);
+    save_board(board, out);
+}

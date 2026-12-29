@@ -1,0 +1,139 @@
+//! Boards around one of the common chips, or with several of them, in many cycles at once.
+//!
+//! What `n` clocks make of a chip is in `many.rt`. The functions here say which chips of the board have a clock:
+//! `*_apart` has the counters that have nothing to do with the picture chip, and `*_beside` the MMC3 that times
+//! its address line 12. `specs/ManyChips.antt` has why the two are all that the board's clock does.
+//#![dialect(Rust)]
+
+use crate::board::exp::Exp;
+use crate::board::exp_vrc::{ExpVrc, ExpVrcKind};
+use crate::board::multichip::{Chip, MultiChip};
+use crate::many::{clock_mmc1, clock_mmc3, clock_vrc24, quiet_vrc24, FOREVER};
+use crate::many_carried;
+
+// ---- Several chips, one at a time: mappers 14, 116, 351 and 556 ----
+
+pub fn multichip_quiet(b: &MultiChip) -> u32
+/*    ensures sem { result ≡ specs.multichip_quiet b.now }*/
+{
+    match b.chip() {
+        Chip::Vrc => quiet_vrc24(&b.vrc),
+        _ => FOREVER,
+    }
+}
+
+/// Whether the MMC3 has the ROM.
+pub fn multichip_mixes(b: &MultiChip) -> bool
+/*    ensures sem { result ≡ specs.chip_is_mmc3 (specs.multichip_chip b.now) }*/
+{
+    match b.chip() {
+        Chip::Mmc3 => true,
+        _ => false,
+    }
+}
+
+pub fn multichip_apart(b: &mut MultiChip, n: u32)
+/*    ensures sem { b.new ≡ specs.multichip_apart n b.old }*/
+{
+    match b.chip() {
+        Chip::Mmc1 => clock_mmc1(&mut b.mmc1, n),
+        Chip::Vrc => clock_vrc24(&mut b.vrc, n),
+        Chip::Mmc3 => {}
+    }
+}
+
+pub fn multichip_beside(b: &mut MultiChip, n: u32)
+/*    ensures sem { b.new ≡ specs.multichip_inner (specs.mmc3_clocks n) b.old }*/
+{
+    match b.chip() {
+        Chip::Mmc3 => clock_mmc3(&mut b.mmc3, n),
+        _ => {}
+    }
+}
+
+// ---- The experimental boards ----
+
+/// Whether the board's clock is no more than `exp_apart` and `exp_beside`. `Host` has a chip that is one of
+/// several.
+pub fn exp_whole(e: &Exp) -> bool
+/*    ensures sem { result ≡ specs.exp_whole e.now }*/
+{
+    match e {
+        Exp::Host(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether there is an MMC3 that watches the picture chip.
+pub fn exp_mixes(e: &Exp) -> bool
+/*    ensures sem { result ≡ specs.exp_mixes e.now }*/
+{
+    match e {
+        Exp::Mmc3(_) | Exp::Mmc1(_) | Exp::Lone(_) | Exp::OneBus(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the VRC4 on the board counts, and not something in its place.
+fn vrc_counts(b: &ExpVrc) -> bool
+/*    ensures sem { result ≡ specs.exp_vrc_counts b.now }*/
+{
+    match b.kind {
+        ExpVrcKind::M563 | ExpVrcKind::M563One | ExpVrcKind::M565 => false,
+        _ => true,
+    }
+}
+
+pub fn exp_quiet(e: &Exp) -> u32
+/*    ensures sem { result ≡ specs.exp_quiet e.now }*/
+{
+    match e {
+        Exp::Vrc(b) => vrc_quiet(b),
+        Exp::Host(_) => 0,
+        _ => FOREVER,
+    }
+}
+
+fn vrc_quiet(b: &ExpVrc) -> u32
+/*    ensures sem { result ≡ specs.exp_vrc_quiet b.now }*/
+{
+    match b.kind {
+        ExpVrcKind::M565 => many_carried::exp_vrc_wait(b),
+        _ => if vrc_counts(b) { quiet_vrc24(&b.vrc) } else { FOREVER },
+    }
+}
+
+fn vrc_apart(b: &mut ExpVrc, n: u32)
+/*    ensures sem { b.new ≡ specs.exp_vrc_apart n b.old }*/
+{
+    match b.kind {
+        ExpVrcKind::M565 => many_carried::exp_vrc(b, n),
+        _ => {
+            if vrc_counts(b) {
+                clock_vrc24(&mut b.vrc, n);
+            }
+        }
+    }
+}
+
+pub fn exp_apart(e: &mut Exp, n: u32)
+/*    ensures sem { e.new ≡ specs.exp_apart n e.old }*/
+{
+    match e {
+        Exp::Mmc1(b) => clock_mmc1(&mut b.mmc1, n),
+        Exp::Vrc(b) => vrc_apart(b, n),
+        _ => {}
+    }
+}
+
+pub fn exp_beside(e: &mut Exp, n: u32)
+/*    ensures sem { e.new ≡ specs.exp_inner (specs.mmc3_clocks n) e.old }*/
+{
+    match e {
+        Exp::Mmc3(b) => clock_mmc3(&mut b.mmc3, n),
+        Exp::Mmc1(b) => clock_mmc3(&mut b.mmc3, n),
+        Exp::Lone(b) => clock_mmc3(&mut b.chip, n),
+        Exp::OneBus(b) => clock_mmc3(&mut b.mmc3, n),
+        _ => {}
+    }
+}

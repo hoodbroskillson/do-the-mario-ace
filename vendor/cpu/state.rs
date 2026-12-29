@@ -1,0 +1,252 @@
+//! Canonical little-endian serialization for the 2A03 6502 CPU state.
+//!
+//! Every field of `Cpu` feeds back into future execution (including
+//! `ane_const` and `lxa_const`, which are read by unofficial opcodes $8B/$AB),
+//! so `key` emits the exact same bytes as `save`.
+//#![dialect(Rust)]
+
+use crate::{Cpu, IntKind, Phase, Seq};
+
+/// Why a saved CPU section was rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CpuStateError {
+    Truncated,
+    InvalidBool(u8),
+    InvalidEnumTag(u8),
+    InvalidValue,
+}
+
+fn put_u8(out: &mut Vec<u8>, v: u8)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u8 v }*/
+{
+    out.push(v);
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_bool v }*/
+{
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_u16 v }*/
+{
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, CpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cpu_get_u8 «data».now pos.old pos.new result }*/
+{
+    if *pos >= data.len() {
+        return Err(CpuStateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, CpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cpu_get_bool «data».now pos.old pos.new result }*/
+{
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(CpuStateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, CpuStateError>
+/*    requires { pos.old ≤ length «data».now }*/
+/*    ensures { pos.new ≤ length «data».now }*/
+/*    ensures codec { specs.decode_step specs.cpu_get_u16 «data».now pos.old pos.new result }*/
+{
+    if data.len() - *pos < 2 {
+        return Err(CpuStateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn encode_phase(phase: Phase) -> u8
+/*    ensures codec { result ≡ specs.encode_phase_tag phase }*/
+{
+    match phase {
+        Phase::Fetch => 0,
+        Phase::Exec => 1,
+        Phase::Interrupt => 2,
+        Phase::Jammed => 3,
+    }
+}
+
+fn decode_phase(tag: u8) -> Result<Phase, CpuStateError>
+/*    ensures codec { result ≡ specs.decode_phase_tag tag }*/
+{
+    match tag {
+        0 => Ok(Phase::Fetch),
+        1 => Ok(Phase::Exec),
+        2 => Ok(Phase::Interrupt),
+        3 => Ok(Phase::Jammed),
+        _ => Err(CpuStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn encode_int_kind(kind: IntKind) -> u8
+/*    ensures codec { result ≡ specs.encode_int_kind_tag kind }*/
+{
+    match kind {
+        IntKind::Reset => 0,
+        IntKind::Nmi => 1,
+        IntKind::Irq => 2,
+        IntKind::Brk => 3,
+    }
+}
+
+fn decode_int_kind(tag: u8) -> Result<IntKind, CpuStateError>
+/*    ensures codec { result ≡ specs.decode_int_kind_tag tag }*/
+{
+    match tag {
+        0 => Ok(IntKind::Reset),
+        1 => Ok(IntKind::Nmi),
+        2 => Ok(IntKind::Irq),
+        3 => Ok(IntKind::Brk),
+        _ => Err(CpuStateError::InvalidEnumTag(tag)),
+    }
+}
+
+/// Appends the canonical encoding of `cpu` to `out`.
+pub fn save(cpu: &Cpu, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_cpu cpu.now }*/
+/*    ensures roundtrip {
+        bit_and cpu.now.p 0x30 ≡ 0x20 →
+        specs.decode_cpu (specs.encode_cpu cpu.now) ≡ Ok (cpu.now, [])
+    }*/
+{
+    put_u8(out, cpu.a);
+    put_u8(out, cpu.x);
+    put_u8(out, cpu.y);
+    put_u8(out, cpu.s);
+    put_u8(out, cpu.p);
+    put_u16(out, cpu.pc);
+    put_u8(out, cpu.ane_const);
+    put_u8(out, cpu.lxa_const);
+
+    put_u8(out, encode_phase(cpu.phase));
+    put_u8(out, cpu.opcode);
+    put_u8(out, cpu.seq.mode);
+    put_u8(out, cpu.seq.op);
+    put_u8(out, cpu.seq.step);
+    put_u8(out, cpu.ptr);
+    put_u8(out, cpu.addr_lo);
+    put_u8(out, cpu.addr_hi);
+    put_u8(out, cpu.data);
+    put_bool(out, cpu.crossed);
+
+    put_u8(out, encode_int_kind(cpu.int_kind));
+    put_bool(out, cpu.vec_nmi);
+    put_bool(out, cpu.nmi_prev);
+    put_bool(out, cpu.nmi_pending);
+    put_bool(out, cpu.irq_line);
+    put_bool(out, cpu.run_nmi);
+    put_bool(out, cpu.run_irq);
+    put_bool(out, cpu.reset_prev);
+    put_bool(out, cpu.rdy_dropped);
+}
+
+/// Appends the search-key bytes for `cpu` (identical to `save`).
+pub fn key(cpu: &Cpu, out: &mut Vec<u8>)
+/*    ensures codec { out.new ≡ out.old ++ specs.encode_key cpu.now }*/
+/*    ensures key_injective {
+        (other : types.Cpu) →
+        bit_and cpu.now.p 0x30 ≡ 0x20 →
+        specs.CpuValid other →
+        specs.encode_key cpu.now ≡ specs.encode_key other →
+        cpu.now ≡ other
+    }*/
+{
+    save(cpu, out);
+}
+
+/// Reads and validates a `Cpu` from `data`, returning `(cpu, bytes_consumed)`.
+pub fn load(data: &[u8]) -> Result<(Cpu, usize), CpuStateError>
+/*    ensures codec {
+        elim result [
+          Ok pair ↦
+            (pair.1 ≤ length «data».now)
+            × (specs.decode_cpu «data».now ≡ Ok (pair.0, drop pair.1 «data».now))
+            × specs.CpuValid pair.0
+        | Err e ↦ specs.decode_cpu «data».now ≡ Err e
+        ]
+    }*/
+{
+    let mut pos = 0;
+    let a = get_u8(data, &mut pos)?;
+    let x = get_u8(data, &mut pos)?;
+    let y = get_u8(data, &mut pos)?;
+    let s = get_u8(data, &mut pos)?;
+    let p = get_u8(data, &mut pos)?;
+    if (p & 0x30) != 0x20 {
+        return Err(CpuStateError::InvalidValue);
+    }
+    let pc = get_u16(data, &mut pos)?;
+    let ane_const = get_u8(data, &mut pos)?;
+    let lxa_const = get_u8(data, &mut pos)?;
+
+    let phase = decode_phase(get_u8(data, &mut pos)?)?;
+    let opcode = get_u8(data, &mut pos)?;
+    let mode = get_u8(data, &mut pos)?;
+    let op = get_u8(data, &mut pos)?;
+    let step = get_u8(data, &mut pos)?;
+    if mode > 34 || op > 75 || step > 7 {
+        return Err(CpuStateError::InvalidValue);
+    }
+    let ptr = get_u8(data, &mut pos)?;
+    let addr_lo = get_u8(data, &mut pos)?;
+    let addr_hi = get_u8(data, &mut pos)?;
+    let bus_data = get_u8(data, &mut pos)?;
+    let crossed = get_bool(data, &mut pos)?;
+
+    let int_kind = decode_int_kind(get_u8(data, &mut pos)?)?;
+    let vec_nmi = get_bool(data, &mut pos)?;
+    let nmi_prev = get_bool(data, &mut pos)?;
+    let nmi_pending = get_bool(data, &mut pos)?;
+    let irq_line = get_bool(data, &mut pos)?;
+    let run_nmi = get_bool(data, &mut pos)?;
+    let run_irq = get_bool(data, &mut pos)?;
+    let reset_prev = get_bool(data, &mut pos)?;
+    let rdy_dropped = get_bool(data, &mut pos)?;
+
+    let cpu = Cpu {
+        a,
+        x,
+        y,
+        s,
+        p,
+        pc,
+        ane_const,
+        lxa_const,
+        phase,
+        opcode,
+        seq: Seq { mode, op, step },
+        ptr,
+        addr_lo,
+        addr_hi,
+        data: bus_data,
+        crossed,
+        int_kind,
+        vec_nmi,
+        nmi_prev,
+        nmi_pending,
+        irq_line,
+        run_nmi,
+        run_irq,
+        reset_prev,
+        rdy_dropped,
+    };
+    Ok((cpu, pos))
+}

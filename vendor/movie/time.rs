@@ -1,0 +1,176 @@
+//! Exact time arithmetic from master clock counts and crystal frequency fractions.
+//!
+//! No floating point is used anywhere. Intermediate products use `u128` so any
+//! `master: u64` (including values up to and beyond `2^62`) computes exactly
+//! without overflow.
+//#![dialect(Rust)]
+
+use crate::Region;
+
+/*ghost { from native.Gcd use gcd as nat_gcd };*/
+
+/// Crystal frequency fractions in Hz, matching `crates/nes/src/clock.rt`.
+/// NTSC: 21.477272... MHz = 236,250,000 / 11 Hz.
+pub const NTSC_HZ_NUM: u64 = 236_250_000;
+pub const NTSC_HZ_DEN: u64 = 11;
+/// PAL: 26.6017125 MHz = 212,813,700 / 8 Hz.
+pub const PAL_HZ_NUM: u64 = 212_813_700;
+pub const PAL_HZ_DEN: u64 = 8;
+/// Dendy: 26.6017125 MHz = 212,813,700 / 8 Hz.
+pub const DENDY_HZ_NUM: u64 = 212_813_700;
+pub const DENDY_HZ_DEN: u64 = 8;
+
+/// Exact elapsed time: `seconds + rem_num / rem_den` seconds.
+///
+/// Normalized so that `0 <= rem_num < rem_den`, `gcd(rem_num, rem_den) == 1`,
+/// and `rem_den == 1` whenever `rem_num == 0`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Elapsed {
+    pub seconds: u64,
+    pub rem_num: u64,
+    pub rem_den: u64,
+/*    ghost valid: { (rem_den > 0) × (rem_num < rem_den) × (nat_gcd rem_num rem_den ≡ 1) },*/
+}
+
+/// Returns `(hz_num, hz_den)` for `region`.
+//#[total]
+pub fn crystal_hz(region: Region) -> (u64, u64)
+/*    ensures { (result.0 > 0) × (result.1 > 0) }*/
+/*    ensures sem { result ≡ specs.crystal_hz_spec region }*/
+{
+    match region {
+        Region::Ntsc => (NTSC_HZ_NUM, NTSC_HZ_DEN),
+        Region::Pal => (PAL_HZ_NUM, PAL_HZ_DEN),
+        Region::Dendy => (DENDY_HZ_NUM, DENDY_HZ_DEN),
+    }
+}
+
+/// Computes exact elapsed time `master * hz_den / hz_num` seconds.
+///
+/// Returns `None` if `hz_num == 0`, `hz_den == 0`, or the whole seconds do not
+/// fit in `u64`.
+//#[total]
+pub fn from_master(master: u64, hz_num: u64, hz_den: u64) -> Option<Elapsed>
+/*    ensures {
+        elim result [
+          | Some e ↦
+              (hz_num > 0)
+                × (hz_den > 0)
+                × (e.seconds ≡ (master * hz_den) / hz_num)
+                × (e.rem_num * hz_num ≡ ((master * hz_den) % hz_num) * e.rem_den)
+                × (e.rem_num < e.rem_den)
+                × (e.rem_den > 0)
+                × (nat_gcd e.rem_num e.rem_den ≡ 1)
+          | None ↦ ⊤
+        ]
+    }*/
+/*    ensures sem { result ≡ specs.from_master_spec master hz_num hz_den }*/
+{
+    if hz_num == 0 || hz_den == 0 {
+        return None;
+    }
+    let num = (master as u128) * (hz_den as u128);
+    let den = hz_num as u128;
+    let secs = num / den;
+    if secs > u64::MAX as u128 {
+        return None;
+    }
+    let rem = (num % den) as u64;
+    if rem == 0 {
+        return Some(Elapsed { seconds: secs as u64, rem_num: 0, rem_den: 1 });
+    }
+    let g = gcd(rem, hz_num);
+    Some(Elapsed {
+        seconds: secs as u64,
+        rem_num: rem / g,
+        rem_den: hz_num / g,
+    })
+}
+
+/// Computes exact elapsed time for `master` ticks in `region`.
+//#[total]
+pub fn for_region(master: u64, region: Region) -> Elapsed
+/*    ensures { (result.rem_den > 0) × (result.rem_num < result.rem_den) × (nat_gcd result.rem_num result.rem_den ≡ 1) }*/
+/*    ensures sem { result ≡ specs.for_region_spec master region }*/
+{
+    let (hz_num, hz_den) = crystal_hz(region);
+    match from_master(master, hz_num, hz_den) {
+        Some(elapsed) => elapsed,
+        None => Elapsed { seconds: 0, rem_num: 0, rem_den: 1 },
+    }
+}
+
+/// Computes truncated (not rounded) milliseconds in `0..1000`.
+//#[total]
+pub fn millis_truncated(elapsed: Elapsed) -> u64
+/*    ensures bounded { result < 1000 }*/
+/*    ensures exact { result ≡ (elapsed.rem_num * 1000) / elapsed.rem_den }*/
+/*    ensures sem { result ≡ specs.millis_truncated_spec elapsed }*/
+{
+    if elapsed.rem_den == 0 {
+        return 0;
+    }
+    let ms = (elapsed.rem_num as u128) * 1000u128 / (elapsed.rem_den as u128);
+    ms as u64
+}
+
+/// Appends two zero-padded ASCII decimal digits for `n < 100`.
+/// Used instead of `format!("{:02}", n)` so `format_hms_ms` can prove exact
+/// byte output (Rattle's `Arguments::flags`/`width` have no `text` spec).
+//#[total]
+fn push_dec2(out: &mut String, n: u64)
+/*    requires { n < 100 }*/
+/*    ensures sem { out.new ≡ out.old ++ specs.encode_dec2 n }*/
+{
+    let d1 = ((n / 10) % 10) as u8;
+    let d0 = (n % 10) as u8;
+    out.push((b'0' + d1) as char);
+    out.push((b'0' + d0) as char);
+}
+
+/// Appends three zero-padded ASCII decimal digits for `n < 1000`.
+/// Used instead of `format!("{:03}", n)` so `format_hms_ms` can prove exact
+/// byte output (Rattle's `Arguments::flags`/`width` have no `text` spec).
+//#[total]
+fn push_dec3(out: &mut String, n: u64)
+/*    requires { n < 1000 }*/
+/*    ensures sem { out.new ≡ out.old ++ specs.encode_dec3 n }*/
+{
+    let d2 = ((n / 100) % 10) as u8;
+    let d1 = ((n / 10) % 10) as u8;
+    let d0 = (n % 10) as u8;
+    out.push((b'0' + d2) as char);
+    out.push((b'0' + d1) as char);
+    out.push((b'0' + d0) as char);
+}
+
+/// Formats `elapsed` as `h:mm:ss.mmm`, truncating sub-millisecond remainder
+/// (never rounding). Hours are not truncated or wrapped at 24.
+//#[total]
+pub fn format_hms_ms(elapsed: Elapsed) -> String
+/*    ensures sem { result ≡ specs.format_hms_ms_spec elapsed }*/
+{
+    let hours = elapsed.seconds / 3600;
+    let minutes = (elapsed.seconds % 3600) / 60;
+    let seconds = elapsed.seconds % 60;
+    let ms = millis_truncated(elapsed);
+    let mut out = format!("{}:", hours);
+    push_dec2(&mut out, minutes);
+    out.push(':');
+    push_dec2(&mut out, seconds);
+    out.push('.');
+    push_dec3(&mut out, ms);
+    out
+}
+//#[total]
+fn gcd(mut a: u64, mut b: u64) -> u64
+/*    ensures pos { (a > 0 ⊎ b > 0) → result > 0 }*/
+/*    ensures is_gcd { result ≡ nat_gcd a b }*/
+{
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}

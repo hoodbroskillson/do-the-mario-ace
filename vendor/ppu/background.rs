@@ -1,0 +1,645 @@
+//! Background tile fetch pipeline and 16-bit shift registers.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_rendering
+//! - https://www.nesdev.org/wiki/PPU_scrolling
+//! - https://www.nesdev.org/wiki/PPU_pinout
+//#![dialect(Rust)]
+
+use cart::Cart;
+
+use super::registers;
+use super::timing;
+use super::Ppu;
+
+/// Holds the latches and 16-bit shifters for the two prefetched background tiles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BgState {
+    pub latch_nt: u8,
+    pub latch_at: u8,
+    pub latch_lo: u8,
+    pub latch_hi: u8,
+    pub shift_pat_lo: u16,
+    pub shift_pat_hi: u16,
+    pub shift_at_lo: u16,
+    pub shift_at_hi: u16,
+    /// Whether the switch of rendering that `Ppu::mask_delay` waits for comes in the first half
+    /// of its dot, before that dot's step of `v`.
+    pub early: bool,
+    /// Whether rendering was on in the dot before this one: the horizontal copy of dot 257 is
+    /// decided then.
+    pub was_on: bool,
+    /// A second access to `$2007` that began in the CPU cycle after another one, while that one is
+    /// still under way: its wait, as in `Ppu::ppudata_read_pending`, or 0.
+    pub next_access: u8,
+    /// Address pins A8 to A13 as the PPU last set them. The octal latch holds the low half.
+    pub addr_high: u8,
+/*    ghost next_access_ok: { next_access ≤ 12 },*/
+/*    ghost addr_high_ok: { addr_high < 64 },*/
+}
+
+impl BgState {
+    pub fn new() -> BgState
+/*        ensures sem { result ≡ specs.bg_new }*/
+    {
+        BgState {
+            latch_nt: 0,
+            latch_at: 0,
+            latch_lo: 0,
+            latch_hi: 0,
+            shift_pat_lo: 0,
+            shift_pat_hi: 0,
+            shift_at_lo: 0,
+            shift_at_hi: 0,
+            early: false,
+            was_on: false,
+            next_access: 0,
+            addr_high: 0,
+        }
+    }
+}
+
+/// Shifts all four background shift registers left by one pixel.
+///
+/// On the 2C02, the low pattern shift register shifts in 0, the high pattern
+/// shift register shifts in 1, and each 8-bit attribute shift register shifts
+/// in its 1-bit attribute latch (represented here by bit 0 of the 16-bit
+/// register, whose low byte is filled uniformly by `load_shifters`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Picture_region
+pub fn shift(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_shift ppu.old }*/
+{
+    ppu.bg.shift_pat_lo <<= 1;
+    ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi << 1) | 1;
+    ppu.bg.shift_at_lo = (ppu.bg.shift_at_lo << 1) | (ppu.bg.shift_at_lo & 1);
+    ppu.bg.shift_at_hi = (ppu.bg.shift_at_hi << 1) | (ppu.bg.shift_at_hi & 1);
+}
+
+/// The palette of the tile just fetched. The PPU keeps the whole attribute byte, and picks two of
+/// its bits in the tile's last dot: by the column as the dot began (`column` is `v` then), and by
+/// the line as it ends.
+/// https://www.nesdev.org/wiki/PPU_attribute_tables
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn tile_palette(ppu: &Ppu, column: u16) -> u8
+/*    ensures { result < 4 }*/
+/*    ensures sem { result ≡ specs.bg_tile_palette ppu.now column }*/
+{
+    let shift = ((ppu.v >> 4) & 4) | (column & 2);
+    (ppu.bg.latch_at >> shift) & 0x03
+}
+
+/// Loads the just-fetched tile latches and its palette `colors` into the low 8 bits of the shifters.
+fn load_shifters(ppu: &mut Ppu, colors: u8)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_load_shifters ppu.old colors }*/
+{
+    ppu.bg.shift_pat_lo = (ppu.bg.shift_pat_lo & 0xFF00) | (ppu.bg.latch_lo as u16);
+    ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi & 0xFF00) | (ppu.bg.latch_hi as u16);
+    let at_lo: u16 = if colors & 0x01 != 0 { 0x00FF } else { 0x0000 };
+    let at_hi: u16 = if colors & 0x02 != 0 { 0x00FF } else { 0x0000 };
+    ppu.bg.shift_at_lo = (ppu.bg.shift_at_lo & 0xFF00) | at_lo;
+    ppu.bg.shift_at_hi = (ppu.bg.shift_at_hi & 0xFF00) | at_hi;
+}
+
+/// Drives a 14-bit address onto the PPU bus and latches A0..A7 into the
+/// external octal latch (ALE dot). If the $2007 read state machine asserts RD
+/// on the same dot, models the ALE+RD conflict: the octal latch holds the
+/// previous data bus byte instead of latching A0..A7, and the read fills
+/// `read_buffer`.
+/// https://www.nesdev.org/wiki/PPU_pinout
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_bus_ale ppu.old addr cart.old }*/
+{
+    let a = addr & 0x3FFF;
+    ppu.bg.addr_high = (a >> 8) as u8;
+    if ppu.ppudata_read_pending == 1 {
+        step_access(ppu);
+        let conflict_addr = (a & 0x3F00) | (ppu.bus_data as u16);
+        ppu.addr_latch = ppu.bus_data;
+        cart.ppu_addr(conflict_addr);
+        let val = cart.ppu_read(conflict_addr, &ppu.ciram);
+        ppu.bus_data = val;
+        ppu.read_buffer = val;
+        timing::increment_x(ppu);
+        timing::increment_y(ppu);
+        return;
+    }
+    if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH
+        && ppu.bg.next_access > super::PPUDATA_READ_MAX
+    {
+        // The CPU already drives the byte of the next write against the address.
+        let at = (a & 0x3F00) | (a & ppu.io_latch as u16);
+        ppu.addr_latch = (at & 0xFF) as u8;
+        cart.ppu_addr(at);
+        let held = ppu.io_latch;
+        store_low_address(ppu, at, cart);
+        ppu.io_latch = held;
+        return;
+    }
+    ppu.addr_latch = (a & 0xFF) as u8;
+    cart.ppu_addr(a);
+    if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH {
+        store_low_address(ppu, a, cart);
+    } else {
+        // /WR falls in the middle of the dot before the one in which a write ends, so the byte on the
+        // pins, the address's low half, goes to this address too.
+        if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH + 1 {
+            cart.ppu_write(a, ppu.addr_latch, &mut ppu.ciram);
+        }
+        step_access(ppu);
+    }
+}
+
+/// `bus_ale` for the address of a nametable byte. If a `$2007` write lands in the same dot, its
+/// byte is on the pins instead of the low half of the address, so the octal latch takes the byte
+/// as the address, and it is stored there. Read from the 2C02's netlist in all four positions of
+/// the clocks (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_rendering#Rendering_with_PPUDATA_accesses
+/// https://www.nesdev.org/wiki/PPU_pinout
+pub fn names_ale(ppu: &mut Ppu, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_names_ale ppu.old cart.old }*/
+{
+    let a = nt_addr(ppu.v);
+    if ppu.ppudata_read_pending != super::PPUDATA_WRITE_FINISH {
+        bus_ale(ppu, a, cart);
+        return;
+    }
+    let at = (a & 0x3F00) | (ppu.io_latch as u16);
+    ppu.bg.addr_high = (a >> 8) as u8;
+    ppu.addr_latch = ppu.io_latch;
+    cart.ppu_addr(at);
+    store_low_address(ppu, at, cart);
+}
+
+/// The end of a `$2007` write in a dot in which the PPU renders. The PPU does not put the CPU's
+/// byte on its bus against its own address: what is stored is the low half of the address `at`
+/// that the PPU fetches from. The latch that held the CPU's byte is tied to the address outputs
+/// meanwhile and takes that value too. (It may change once more in the instant in which the two
+/// part and `v` steps; that is a race and is not modelled.)
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+fn store_low_address(ppu: &mut Ppu, at: u16, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_store_low_address ppu.old at cart.old }*/
+{
+    step_access(ppu);
+    let byte = (at & 0xFF) as u8;
+    ppu.bus_data = byte;
+    registers::refresh_latch(ppu, byte, 0xFF);
+    cart.ppu_write(at, byte, &mut ppu.ciram);
+    timing::increment_x(ppu);
+    timing::increment_y(ppu);
+}
+
+/// Reads from the PPU bus using the current upper 6 address bits from `addr`
+/// and the lower 8 bits latched in `addr_latch` (RD dot). This produces the
+/// hybrid-address effect when `v` changes between ALE and RD. If the $2007
+/// read state machine asserts RD on the same dot, the fetched byte also fills
+/// `read_buffer`.
+/// https://www.nesdev.org/wiki/PPU_pinout
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new, result) ≡ specs.bg_bus_read ppu.old addr cart.old }*/
+{
+    let eff_addr = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    let writes = ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH;
+    if writes {
+        store_low_address(ppu, eff_addr, cart);
+    }
+    let wrote = ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH + 1;
+    let val = if ppu.mask_delay == 1 && !ppu.mask_next_active {
+        // Rendering goes off in this dot. The PPU ends the read and puts an address on its bus again:
+        // `v` if that happens in the first half of the dot of a pattern byte, and otherwise still the
+        // one of the fetch.
+        ((if ppu.bg.early && addr < 0x2000 { ppu.v } else { addr }) & 0xFF) as u8
+    } else if wrote || raises_ale(ppu) {
+        read_under_access(ppu, addr, wrote, cart)
+    } else {
+        cart.ppu_read(eff_addr, &ppu.ciram)
+    };
+    ppu.bg.addr_high = (eff_addr >> 8) as u8;
+    ppu.bus_data = val;
+    if writes {
+        return val;
+    }
+    if ppu.ppudata_read_pending == 1 {
+        ppu.read_buffer = val;
+        timing::increment_x(ppu);
+        timing::increment_y(ppu);
+    }
+    step_access(ppu);
+    val
+}
+
+/// A render read in a dot in which an access to `$2007` holds the octal latch open, or has /WR fall
+/// (`wrote`). `v` can have changed the high half of the address since the dot before, and the memory
+/// still answers to the address of that dot. That byte goes into the open latch, or by /WR to the new
+/// address. This holds for memories that take more than half a dot (93 ns) to answer.
+/// https://www.nesdev.org/wiki/PPU_pinout
+fn read_under_access(ppu: &mut Ppu, addr: u16, wrote: bool, cart: &mut Cart) -> u8
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem {
+        (ppu.new, cart.new, result) ≡ specs.bg_read_under_access ppu.old addr wrote cart.old
+    }*/
+{
+    let before = ((ppu.bg.addr_high as u16) << 8) | (ppu.addr_latch as u16);
+    let first = cart.ppu_read(before, &ppu.ciram);
+    if !wrote {
+        ppu.addr_latch = first;
+    }
+    let at = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    if wrote {
+        cart.ppu_write(at, first, &mut ppu.ciram);
+    }
+    cart.ppu_read(at, &ppu.ciram)
+}
+
+/// Whether an access to `$2007` puts out its own address in this dot, two before the one in which it
+/// ends. In a dot in which the PPU also reads, the octal latch is then open while a byte comes in
+/// and takes the byte as the low half of the address, so the byte at that address follows.
+/// https://www.nesdev.org/wiki/PPU_pinout
+pub fn raises_ale(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.bg_raises_ale ppu.now }*/
+{
+    let wait = ppu.ppudata_read_pending;
+    let next = ppu.bg.next_access;
+    wait == 3
+        || wait == super::PPUDATA_WRITE_FINISH + 2
+        || (wait == 2 && next > 0 && next <= super::PPUDATA_READ_MAX)
+}
+
+/// Whether an access to `$2007` ends in this dot and steps `v`.
+pub fn access_lands(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.access_lands ppu.now }*/
+{
+    ppu.ppudata_read_pending == 1 || ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH
+}
+
+/// Counts one dot of the accesses to `$2007` that are under way. When the first of two ends, the
+/// second takes its place.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+pub fn step_access(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_step_access ppu.old }*/
+{
+    if ppu.bg.next_access > 0 {
+        ppu.bg.next_access -= 1;
+    }
+    if access_lands(ppu) {
+        ppu.ppudata_read_pending = ppu.bg.next_access;
+        ppu.bg.next_access = 0;
+    } else if ppu.ppudata_read_pending > 0 {
+        ppu.ppudata_read_pending -= 1;
+    }
+}
+
+/// The first of two writes ends a dot early, so /WR falls in the dot that has just run. A read dot
+/// there has the octal latch open for this access, and the byte in the latch goes to its own address.
+/// What the PPU then keeps is that byte, or the memory's own where it can't be written.
+pub fn store_in_last_dot(ppu: &mut Ppu, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_store_in_last_dot ppu.old cart.old }*/
+{
+    let at = ((ppu.bg.addr_high as u16) << 8) | (ppu.addr_latch as u16);
+    cart.ppu_write(at, ppu.addr_latch, &mut ppu.ciram);
+    if ppu.dot & 1 == 1 {
+        let byte = cart.ppu_read(at, &ppu.ciram);
+        ppu.bus_data = byte;
+        keep_instead(ppu, ppu.dot - 1, byte);
+    }
+}
+
+/// Puts `byte` in the place of the one that the background's fetch in dot `dot` has just read.
+fn keep_instead(ppu: &mut Ppu, dot: u16, byte: u8)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_keep_instead ppu.old dot byte }*/
+{
+    if dot & 7 == 2 {
+        ppu.bg.latch_nt = byte;
+        return;
+    }
+    if dot == 0 || dot > 336 || dot > 256 && dot <= 320 {
+        return;
+    }
+    if dot & 7 == 4 {
+        ppu.bg.latch_at = byte;
+    } else if dot & 7 == 6 {
+        ppu.bg.latch_lo = byte;
+    } else {
+        ppu.bg.latch_hi = byte;
+        ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi & 0xFF00) | byte as u16;
+    }
+}
+
+/// `bus_read` for a nametable byte, for which the latch of the CPU's byte is not tied to the
+/// address (see `store_low_address`).
+pub fn names_read(ppu: &mut Ppu, cart: &mut Cart) -> u8
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new, result) ≡ specs.bg_names_read ppu.old cart.old }*/
+{
+    let held = ppu.io_latch;
+    let read = bus_read(ppu, nt_addr(ppu.v), cart);
+    ppu.io_latch = held;
+    read
+}
+
+/// Whether rendering goes off in the first half of the dot that runs now. The step of `v` in that
+/// dot is then made all the same, but as outside rendering.
+pub fn stops_early(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.bg_stops_early ppu.now }*/
+{
+    ppu.bg.early && ppu.mask_delay == 1 && !ppu.mask_next_active
+}
+
+/// Whether rendering goes on in the first half of the dot that runs now.
+pub fn starts_early(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.bg_starts_early ppu.now }*/
+{
+    ppu.bg.early && ppu.mask_delay == 1 && ppu.mask_next_active && !ppu.rendering_active
+}
+
+/// A dot in the first half of which rendering goes on: its address still comes onto the bus, and in
+/// an odd dot the octal latch still takes it, so that the next dot reads from there. No byte is kept.
+/// Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn open_bus(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_open_bus ppu.old dot cart.old }*/
+{
+    let addr = fetch_addr(ppu, dot);
+    if dot & 1 == 1 {
+        bus_ale(ppu, addr, cart);
+    } else {
+        ppu.bg.addr_high = (addr >> 8) as u8;
+        cart.ppu_addr((addr & 0x3F00) | ppu.addr_latch as u16);
+    }
+}
+
+/// The address on the bus in dot `dot` of a line, if rendering has gone on in this very dot. Where an
+/// attribute byte would be next, it is still the nametable's, and where a sprite's pattern would be
+/// next, still the background's: the PPU knows of those fetches only a dot later.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn fetch_addr(ppu: &Ppu, dot: u16) -> u16
+/*    ensures { result < 16384 }*/
+/*    ensures sem { result ≡ specs.bg_fetch_addr ppu.now dot }*/
+{
+    let step = dot.wrapping_add(7) & 7;
+    if step < 4 || dot > 336 {
+        return nt_addr(ppu.v);
+    }
+    let low = pt_addr(ppu);
+    if step < 6 { low } else { low.wrapping_add(8) & 0x3FFF }
+}
+
+/// The step of `v` at the end of a tile's fetches: coarse X, and at dot 256 fine Y as well. Where rendering has just gone off, the counters that the dot steps
+/// count as they do outside rendering: at dot 256 all of `v`, by 1 or 32, and elsewhere coarse X
+/// alone, by 1 and without a carry, or not at all where `$2000` asks for steps of 32. Read from a
+/// switch-level simulation of the 2C02 (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+fn step_v(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_step_v ppu.old dot }*/
+{
+    if !stops_early(ppu) {
+        timing::increment_x(ppu);
+        if dot == 256 {
+            timing::increment_y(ppu);
+        }
+        return;
+    }
+    let by_32 = ppu.ctrl & 0x04 != 0;
+    if dot == 256 {
+        let step: u16 = if by_32 { 32 } else { 1 };
+        ppu.v = ppu.v.wrapping_add(step) & 0x7FFF;
+    } else if !by_32 {
+        ppu.v = (ppu.v & 0x7FE0) | (ppu.v.wrapping_add(1) & 0x001F);
+    }
+}
+
+/// Copies `t` to `v` in the last dot of a tile's fetches, for a second write to `$2006`. As the dot
+/// steps `v` anyway, both put their value on the same wires: `v` and `t` get the bits that are set in
+/// both, in the parts that the dot steps, which are the horizontal ones and at dot 256 the vertical
+/// ones too.
+/// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+fn land_on_step(ppu: &mut Ppu, dot: u16)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.bg_land_on_step ppu.old dot }*/
+{
+    timing::increment_x(ppu);
+    let mut parts: u16 = 0x041F;
+    if dot == 256 {
+        timing::increment_y(ppu);
+        parts = 0x7FFF;
+    }
+    ppu.t &= ppu.v | !parts;
+    ppu.v = ppu.t;
+    ppu.v_copy_delay = 0;
+}
+
+/// Runs one step of the 8-dot background fetch cycle (dots 1..=256 and 321..=336).
+pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_fetch_step ppu.old dot cart.old }*/
+{
+    match dot & 7 {
+        1 => {
+            names_ale(ppu, cart);
+        }
+        2 => {
+            ppu.bg.latch_nt = names_read(ppu, cart);
+        }
+        3 => {
+            bus_ale(ppu, at_addr(ppu.v), cart);
+        }
+        4 => {
+            ppu.bg.latch_at = bus_read(ppu, at_addr(ppu.v), cart);
+        }
+        5 => {
+            let addr = pt_addr(ppu);
+            bus_ale(ppu, addr, cart);
+        }
+        6 => {
+            let addr = pt_addr(ppu);
+            ppu.bg.latch_lo = bus_read(ppu, addr, cart);
+        }
+        7 => {
+            let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
+            bus_ale(ppu, addr, cart);
+        }
+        0 => {
+            // If a deferred $2007 access completes on this dot, bus_read already
+            // incremented coarse X and Y; do not step either twice.
+            // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+            let r7_inc = access_lands(ppu);
+            let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
+            let column = ppu.v;
+            ppu.bg.latch_hi = bus_read(ppu, addr, cart);
+            if ppu.v_copy_delay == 1 {
+                land_on_step(ppu, dot);
+            } else if !r7_inc {
+                step_v(ppu, dot);
+            }
+            load_shifters(ppu, tile_palette(ppu, column));
+        }
+        _ => {}
+    }
+}
+
+/// Runs the two unused nametable fetches at dots 337..=340. The first loads the nametable tile
+/// latch as in any tile; the second falls on the dot that would load the attribute latch, and its
+/// byte is dropped.
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn unused_nt_fetch(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_unused_nt_fetch ppu.old dot cart.old }*/
+{
+    if dot & 1 == 1 {
+        names_ale(ppu, cart);
+        return;
+    }
+    let read = names_read(ppu, cart);
+    if dot == 338 {
+        ppu.bg.latch_nt = read;
+    }
+}
+
+/// Dot 0 of a rendered line. The PPU puts the address of the low pattern byte of the tile that the
+/// unused nametable fetches named on its bus, and reads nothing.
+/// Where a `$2007` read comes in the next dot, memory answers it first with the byte at this
+/// address, which is then on the pins as the low half of the next one (see `bus_ale`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+pub fn idle_ale(ppu: &mut Ppu, cart: &mut Cart)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }*/
+/*    ensures sem { (ppu.new, cart.new) ≡ specs.bg_idle_ale ppu.old cart.old }*/
+{
+    let addr = pt_addr(ppu);
+    let read_follows = ppu.ppudata_read_pending == 2;
+    bus_ale(ppu, addr, cart);
+    if read_follows {
+        ppu.bus_data = cart.ppu_read(addr, &ppu.ciram);
+    }
+}
+
+pub fn nt_addr(v: u16) -> u16
+/*    ensures { result < 16384 }*/
+/*    ensures sem { result ≡ specs.nt_addr v }*/
+{
+    0x2000 | (v & 0x0FFF)
+}
+
+pub fn at_addr(v: u16) -> u16
+/*    ensures { result < 16384 }*/
+/*    ensures sem { result ≡ specs.at_addr v }*/
+{
+    0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)
+}
+
+pub(crate) fn pt_addr(ppu: &Ppu) -> u16
+/*    ensures { result < 16384 }*/
+/*    ensures sem { result ≡ specs.pt_addr ppu.now }*/
+{
+    let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0x0000 };
+    let fine_y = (ppu.v >> 12) & 7;
+    table | ((ppu.bg.latch_nt as u16) << 4) | fine_y
+}

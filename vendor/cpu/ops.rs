@@ -1,0 +1,587 @@
+//! ALU, flag, register, branch, and unofficial operation helpers.
+//!
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+//! Reference: https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+//! Decimal mode is absent on the 2A03: D is stored/pushed, ignored by ADC/SBC/ARR.
+//#![dialect(Rust)]
+
+use crate::decode;
+use crate::Cpu;
+
+pub const FLAG_C: u8 = 0x01;
+pub const FLAG_Z: u8 = 0x02;
+pub const FLAG_I: u8 = 0x04;
+pub const FLAG_D: u8 = 0x08;
+pub const FLAG_B: u8 = 0x10;
+pub const FLAG_U: u8 = 0x20;
+pub const FLAG_V: u8 = 0x40;
+pub const FLAG_N: u8 = 0x80;
+
+/// Forces bit 5 (U) set and bit 4 (B) clear in a status byte.
+pub fn norm_p(val: u8) -> u8
+/*    ensures { (bit_and result 0x30 ≡ 0x20) × (result ≡ specs.ops.norm_p val) }*/
+{
+    (val | FLAG_U) & !FLAG_B
+}
+
+pub fn set_flag(cpu: &mut Cpu, flag: u8, on: bool)
+/*    requires { bit_and flag 0x30 ≡ 0 }*/
+/*    ensures {
+        (bit_and cpu.old.p 0x30 ≡ 0x20 → bit_and cpu.new.p 0x30 ≡ 0x20)
+        × (cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p flag on })
+    }*/
+{
+    if on {
+        cpu.p |= flag;
+    } else {
+        cpu.p &= !flag;
+    }
+}
+
+pub fn set_nz(cpu: &mut Cpu, val: u8)
+/*    ensures { cpu.new ≡ record cpu.old { p = specs.ops.set_nz_p cpu.old.p val } }*/
+{
+    set_flag(cpu, FLAG_Z, val == 0);
+    set_flag(cpu, FLAG_N, (val & 0x80) != 0);
+}
+
+fn adc(cpu: &mut Cpu, val: u8)
+/*    ensures {
+        cpu.new ≡ record cpu.old {
+            a = specs.ops.adc_value cpu.old.a val (specs.ops.flag_c cpu.old.p);
+            p = specs.ops.adc_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p);
+        }
+    }*/
+{
+    let carry: u16 = if (cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+    let sum = (cpu.a as u16) + (val as u16) + carry;
+    let res = (sum & 0xFF) as u8;
+    let ov = (!(cpu.a ^ val) & (cpu.a ^ res) & 0x80) != 0;
+    cpu.a = res;
+    set_flag(cpu, FLAG_C, sum > 0xFF);
+    set_flag(cpu, FLAG_V, ov);
+    set_nz(cpu, res);
+}
+
+fn cmp(cpu: &mut Cpu, reg: u8, val: u8)
+/*    ensures { cpu.new ≡ record cpu.old { p = specs.ops.cmp_p cpu.old.p reg val } }*/
+{
+    let res = reg.wrapping_sub(val);
+    set_flag(cpu, FLAG_C, reg >= val);
+    set_nz(cpu, res);
+}
+
+fn asl(cpu: &mut Cpu, val: u8) -> u8
+/*    ensures {
+        (cpu.new ≡ record cpu.old { p = specs.ops.asl_p cpu.old.p val })
+        × (result ≡ specs.ops.asl_value val)
+    }*/
+{
+    set_flag(cpu, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1);
+    set_nz(cpu, res);
+    res
+}
+
+fn lsr(cpu: &mut Cpu, val: u8) -> u8
+/*    ensures {
+        (cpu.new ≡ record cpu.old { p = specs.ops.lsr_p cpu.old.p val })
+        × (result ≡ specs.ops.lsr_value val)
+    }*/
+{
+    set_flag(cpu, FLAG_C, (val & 0x01) != 0);
+    let res = val >> 1;
+    set_nz(cpu, res);
+    res
+}
+
+fn rol(cpu: &mut Cpu, val: u8) -> u8
+/*    ensures {
+        (cpu.new ≡ record cpu.old { p = specs.ops.rol_p cpu.old.p val (specs.ops.flag_c cpu.old.p) })
+        × (result ≡ specs.ops.rol_value val (specs.ops.flag_c cpu.old.p))
+    }*/
+{
+    let carry: u8 = if (cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+    set_flag(cpu, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1) | carry;
+    set_nz(cpu, res);
+    res
+}
+
+fn ror(cpu: &mut Cpu, val: u8) -> u8
+/*    ensures {
+        (cpu.new ≡ record cpu.old { p = specs.ops.ror_p cpu.old.p val (specs.ops.flag_c cpu.old.p) })
+        × (result ≡ specs.ops.ror_value val (specs.ops.flag_c cpu.old.p))
+    }*/
+{
+    let carry: u8 = if (cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+    set_flag(cpu, FLAG_C, (val & 0x01) != 0);
+    let res = (val >> 1) | carry;
+    set_nz(cpu, res);
+    res
+}
+
+/// Applies a read or immediate operation to `cpu` with operand `val`.
+/// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+pub fn exec_read(cpu: &mut Cpu, op: u8, val: u8)
+/*    ensures {
+        (op ≡ 0 → cpu.new ≡ cpu.old)
+        × (op ≡ 1 → cpu.new ≡ record cpu.old { a = specs.ops.ora_value cpu.old.a val; p = specs.ops.set_nz_p cpu.old.p (specs.ops.ora_value cpu.old.a val) })
+        × (op ≡ 2 → cpu.new ≡ record cpu.old { a = specs.ops.and_value cpu.old.a val; p = specs.ops.set_nz_p cpu.old.p (specs.ops.and_value cpu.old.a val) })
+        × (op ≡ 3 → cpu.new ≡ record cpu.old { a = specs.ops.eor_value cpu.old.a val; p = specs.ops.set_nz_p cpu.old.p (specs.ops.eor_value cpu.old.a val) })
+        × (op ≡ 4 → cpu.new ≡ record cpu.old { a = specs.ops.adc_value cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.adc_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 5 → cpu.new ≡ record cpu.old { a = specs.ops.sbc_value cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.sbc_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 6 → cpu.new ≡ record cpu.old { p = specs.ops.cmp_p cpu.old.p cpu.old.a val })
+        × (op ≡ 7 → cpu.new ≡ record cpu.old { p = specs.ops.cmp_p cpu.old.p cpu.old.x val })
+        × (op ≡ 8 → cpu.new ≡ record cpu.old { p = specs.ops.cmp_p cpu.old.p cpu.old.y val })
+        × (op ≡ 9 → cpu.new ≡ record cpu.old { p = specs.ops.bit_p cpu.old.p cpu.old.a val })
+        × (op ≡ 10 → cpu.new ≡ record cpu.old { a = val; p = specs.ops.set_nz_p cpu.old.p val })
+        × (op ≡ 11 → cpu.new ≡ record cpu.old { x = val; p = specs.ops.set_nz_p cpu.old.p val })
+        × (op ≡ 12 → cpu.new ≡ record cpu.old { y = val; p = specs.ops.set_nz_p cpu.old.p val })
+    }*/
+/*    ensures unoff {
+        (op ≡ 0 → cpu.new ≡ cpu.old)
+        × (op ≡ 5 → cpu.new ≡ record cpu.old { a = specs.ops.sbc_value cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.sbc_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 13 → cpu.new ≡ record cpu.old { a = val; x = val; p = specs.ops.lax_p cpu.old.p val })
+        × (op ≡ 15 → cpu.new ≡ record cpu.old { a = specs.ops.anc_a cpu.old.a val; p = specs.ops.anc_p cpu.old.p cpu.old.a val })
+        × (op ≡ 16 → cpu.new ≡ record cpu.old { a = specs.ops.alr_a cpu.old.a val; p = specs.ops.alr_p cpu.old.p cpu.old.a val })
+        × (op ≡ 17 → cpu.new ≡ record cpu.old { a = specs.ops.arr_a cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.arr_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 20 → cpu.new ≡ record cpu.old { x = specs.ops.sbx_x cpu.old.a cpu.old.x val; p = specs.ops.sbx_p cpu.old.p cpu.old.a cpu.old.x val })
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        (op ≡ 14 → cpu.new ≡ record cpu.old {
+            a = specs.ops.las_val cpu.old.s val;
+            x = specs.ops.las_val cpu.old.s val;
+            s = specs.ops.las_val cpu.old.s val;
+            p = specs.ops.las_p cpu.old.p cpu.old.s val;
+        })
+        × (op ≡ 18 → cpu.new ≡ record cpu.old {
+            a = specs.ops.ane_a cpu.old.ane_const cpu.old.a cpu.old.x val;
+            p = specs.ops.ane_p cpu.old.ane_const cpu.old.p cpu.old.a cpu.old.x val;
+        })
+        × (op ≡ 19 → cpu.new ≡ record cpu.old {
+            a = specs.ops.lxa_val cpu.old.lxa_const cpu.old.a val;
+            x = specs.ops.lxa_val cpu.old.lxa_const cpu.old.a val;
+            p = specs.ops.lxa_p cpu.old.lxa_const cpu.old.p cpu.old.a val;
+        })
+    }*/
+{
+    match op {
+        decode::OP_NOP => {}
+        decode::OP_ORA => {
+            cpu.a |= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_AND => {
+            cpu.a &= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_EOR => {
+            cpu.a ^= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_ADC => adc(cpu, val),
+        decode::OP_SBC => adc(cpu, !val),
+        decode::OP_CMP => cmp(cpu, cpu.a, val),
+        decode::OP_CPX => cmp(cpu, cpu.x, val),
+        decode::OP_CPY => cmp(cpu, cpu.y, val),
+        decode::OP_BIT => {
+            set_flag(cpu, FLAG_Z, (cpu.a & val) == 0);
+            set_flag(cpu, FLAG_V, (val & 0x40) != 0);
+            set_flag(cpu, FLAG_N, (val & 0x80) != 0);
+        }
+        decode::OP_LDA => {
+            cpu.a = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LDX => {
+            cpu.x = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LDY => {
+            cpu.y = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LAX => {
+            cpu.a = val;
+            cpu.x = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LAS => {
+            let v = val & cpu.s;
+            cpu.a = v;
+            cpu.x = v;
+            cpu.s = v;
+            set_nz(cpu, v);
+        }
+        _ => exec_read_imm_unofficial(cpu, op, val),
+    }
+}
+
+fn exec_read_imm_unofficial(cpu: &mut Cpu, op: u8, val: u8)
+/*    ensures unoff {
+        (op ≡ 15 → cpu.new ≡ record cpu.old { a = specs.ops.anc_a cpu.old.a val; p = specs.ops.anc_p cpu.old.p cpu.old.a val })
+        × (op ≡ 16 → cpu.new ≡ record cpu.old { a = specs.ops.alr_a cpu.old.a val; p = specs.ops.alr_p cpu.old.p cpu.old.a val })
+        × (op ≡ 17 → cpu.new ≡ record cpu.old { a = specs.ops.arr_a cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.arr_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 20 → cpu.new ≡ record cpu.old { x = specs.ops.sbx_x cpu.old.a cpu.old.x val; p = specs.ops.sbx_p cpu.old.p cpu.old.a cpu.old.x val })
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        (op ≡ 18 → cpu.new ≡ record cpu.old {
+            a = specs.ops.ane_a cpu.old.ane_const cpu.old.a cpu.old.x val;
+            p = specs.ops.ane_p cpu.old.ane_const cpu.old.p cpu.old.a cpu.old.x val;
+        })
+        × (op ≡ 19 → cpu.new ≡ record cpu.old {
+            a = specs.ops.lxa_val cpu.old.lxa_const cpu.old.a val;
+            x = specs.ops.lxa_val cpu.old.lxa_const cpu.old.a val;
+            p = specs.ops.lxa_p cpu.old.lxa_const cpu.old.p cpu.old.a val;
+        })
+    }*/
+{
+    match op {
+        decode::OP_ANC => {
+            cpu.a &= val;
+            set_nz(cpu, cpu.a);
+            set_flag(cpu, FLAG_C, (cpu.a & 0x80) != 0);
+        }
+        decode::OP_ALR => {
+            let v = cpu.a & val;
+            cpu.a = lsr(cpu, v);
+        }
+        decode::OP_ARR => {
+            // Binary-mode ARR (no decimal fixup on 2A03).
+            let c: u8 = if (cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+            let r = ((cpu.a & val) >> 1) | c;
+            cpu.a = r;
+            set_nz(cpu, r);
+            set_flag(cpu, FLAG_C, (r & 0x40) != 0);
+            set_flag(cpu, FLAG_V, (((r >> 6) ^ (r >> 5)) & 1) != 0);
+        }
+        decode::OP_ANE => {
+            // Unstable opcode $8B: uses configurable magic constant.
+            let v = (cpu.a | cpu.ane_const) & cpu.x & val;
+            cpu.a = v;
+            set_nz(cpu, v);
+        }
+        decode::OP_LXA => {
+            // Unstable opcode $AB: uses configurable magic constant.
+            let v = (cpu.a | cpu.lxa_const) & val;
+            cpu.a = v;
+            cpu.x = v;
+            set_nz(cpu, v);
+        }
+        decode::OP_SBX => {
+            let t = cpu.a & cpu.x;
+            let r = t.wrapping_sub(val);
+            cpu.x = r;
+            set_flag(cpu, FLAG_C, t >= val);
+            set_nz(cpu, r);
+        }
+        _ => {}
+    }
+}
+
+/// Applies a read-modify-write operation to `val` and returns the new byte.
+/// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+pub fn exec_rmw(cpu: &mut Cpu, op: u8, val: u8) -> u8
+/*    ensures {
+        (op ≡ 21 → (cpu.new ≡ record cpu.old { p = specs.ops.asl_p cpu.old.p val }) × (result ≡ specs.ops.asl_value val))
+        × (op ≡ 22 → (cpu.new ≡ record cpu.old { p = specs.ops.rol_p cpu.old.p val (specs.ops.flag_c cpu.old.p) }) × (result ≡ specs.ops.rol_value val (specs.ops.flag_c cpu.old.p)))
+        × (op ≡ 23 → (cpu.new ≡ record cpu.old { p = specs.ops.lsr_p cpu.old.p val }) × (result ≡ specs.ops.lsr_value val))
+        × (op ≡ 24 → (cpu.new ≡ record cpu.old { p = specs.ops.ror_p cpu.old.p val (specs.ops.flag_c cpu.old.p) }) × (result ≡ specs.ops.ror_value val (specs.ops.flag_c cpu.old.p)))
+        × (op ≡ 25 → (cpu.new ≡ record cpu.old { p = specs.ops.set_nz_p cpu.old.p (specs.ops.dec_value val) }) × (result ≡ specs.ops.dec_value val))
+        × (op ≡ 26 → (cpu.new ≡ record cpu.old { p = specs.ops.set_nz_p cpu.old.p (specs.ops.inc_value val) }) × (result ≡ specs.ops.inc_value val))
+    }*/
+/*    ensures unoff {
+        (op ≡ 27 → (cpu.new ≡ record cpu.old { a = specs.ops.slo_a cpu.old.a val; p = specs.ops.slo_p cpu.old.p cpu.old.a val }) × (result ≡ specs.ops.slo_value val))
+        × (op ≡ 28 → (cpu.new ≡ record cpu.old { a = specs.ops.rla_a cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.rla_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) }) × (result ≡ specs.ops.rla_value val (specs.ops.flag_c cpu.old.p)))
+        × (op ≡ 29 → (cpu.new ≡ record cpu.old { a = specs.ops.sre_a cpu.old.a val; p = specs.ops.sre_p cpu.old.p cpu.old.a val }) × (result ≡ specs.ops.sre_value val))
+        × (op ≡ 30 → (cpu.new ≡ record cpu.old { a = specs.ops.rra_a cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.rra_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) }) × (result ≡ specs.ops.rra_value val (specs.ops.flag_c cpu.old.p)))
+        × (op ≡ 31 → (cpu.new ≡ record cpu.old { p = specs.ops.dcp_p cpu.old.p cpu.old.a val }) × (result ≡ specs.ops.dcp_value val))
+        × (op ≡ 32 → (cpu.new ≡ record cpu.old { a = specs.ops.isc_a cpu.old.a val (specs.ops.flag_c cpu.old.p); p = specs.ops.isc_p cpu.old.p cpu.old.a val (specs.ops.flag_c cpu.old.p) }) × (result ≡ specs.ops.isc_value val))
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match op {
+        decode::OP_ASL => asl(cpu, val),
+        decode::OP_ROL => rol(cpu, val),
+        decode::OP_LSR => lsr(cpu, val),
+        decode::OP_ROR => ror(cpu, val),
+        decode::OP_DEC => {
+            let v = val.wrapping_sub(1);
+            set_nz(cpu, v);
+            v
+        }
+        decode::OP_INC => {
+            let v = val.wrapping_add(1);
+            set_nz(cpu, v);
+            v
+        }
+        decode::OP_SLO => {
+            let v = asl(cpu, val);
+            cpu.a |= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_RLA => {
+            let v = rol(cpu, val);
+            cpu.a &= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_SRE => {
+            let v = lsr(cpu, val);
+            cpu.a ^= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_RRA => {
+            let v = ror(cpu, val);
+            adc(cpu, v);
+            v
+        }
+        decode::OP_DCP => {
+            let v = val.wrapping_sub(1);
+            cmp(cpu, cpu.a, v);
+            v
+        }
+        decode::OP_ISC => {
+            let v = val.wrapping_add(1);
+            adc(cpu, !v);
+            v
+        }
+        _ => val,
+    }
+}
+
+/// Value to write for a non-unstable store instruction.
+pub fn store_val(cpu: &Cpu, op: u8) -> u8
+/*    ensures {
+        (op ≡ 33 → result ≡ cpu.now.a)
+        × (op ≡ 34 → result ≡ cpu.now.x)
+        × (op ≡ 35 → result ≡ cpu.now.y)
+        × (op ≡ 36 → result ≡ bit_and cpu.now.a cpu.now.x)
+        × (¬ (op ≡ 33) → ¬ (op ≡ 34) → ¬ (op ≡ 35) → ¬ (op ≡ 36) → result ≡ 0)
+    }*/
+{
+    match op {
+        decode::OP_STA => cpu.a,
+        decode::OP_STX => cpu.x,
+        decode::OP_STY => cpu.y,
+        decode::OP_SAX => cpu.a & cpu.x,
+        _ => 0,
+    }
+}
+
+/// Prepares `cpu.data` and `cpu.addr_hi` for the final write cycle of an
+/// indexed store, including page-cross high-byte corruption for SHA/SHY/SHX/TAS.
+/// If RDY went low on the preceding dummy read cycle, the `& (H + 1)` term is
+/// dropped on the NMOS 6502.
+/// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+pub fn prepare_indexed_store(cpu: &mut Cpu, op: u8, base_hi: u8, crossed: bool)
+/*    ensures {
+        (op ≡ 33 ⊎ op ≡ 34 ⊎ op ≡ 35) →
+            cpu.new ≡ record cpu.old {
+                rdy_dropped = false;
+                «data» = cond (eqb op 33) cpu.old.a (cond (eqb op 34) cpu.old.x cpu.old.y);
+                addr_hi = cond crossed ((base_hi + 1) % 256) base_hi;
+            }
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ false)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph0 : specs.cycle_step.CpuPhase = elim cpu.old.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            ph0 cpu.old.opcode cpu.old.seq.mode
+            op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        (specs.unofficial.prepare_sh_store_ok c0 c1 base_hi crossed
+            cpu.old.rdy_dropped cpu.new.rdy_dropped
+            cpu.old.ane_const cpu.old.lxa_const cpu.new.ane_const cpu.new.lxa_const)
+        × (cpu.new.seq.op ≡ cpu.old.seq.op)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+        × (cpu.new.nmi_pending ≡ cpu.old.nmi_pending)
+        × (cpu.new.irq_line ≡ cpu.old.irq_line)
+        × (cpu.new.run_nmi ≡ cpu.old.run_nmi)
+        × (cpu.new.run_irq ≡ cpu.old.run_irq)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+    }*/
+{
+    let hi_plus_1 = base_hi.wrapping_add(1);
+    let drop_h = cpu.rdy_dropped;
+    cpu.rdy_dropped = false;
+    let val = match op {
+        decode::OP_SHA => {
+            if drop_h { cpu.a & cpu.x } else { cpu.a & cpu.x & hi_plus_1 }
+        }
+        decode::OP_SHY => {
+            if drop_h { cpu.y } else { cpu.y & hi_plus_1 }
+        }
+        decode::OP_SHX => {
+            if drop_h { cpu.x } else { cpu.x & hi_plus_1 }
+        }
+        decode::OP_TAS => {
+            cpu.s = cpu.a & cpu.x;
+            if drop_h { cpu.s } else { cpu.s & hi_plus_1 }
+        }
+        _ => {
+            cpu.data = store_val(cpu, op);
+            cpu.addr_hi = if crossed { hi_plus_1 } else { base_hi };
+            return;
+        }
+    };
+    cpu.data = val;
+    cpu.addr_hi = if crossed {
+        if drop_h { hi_plus_1 } else { val }
+    } else {
+        base_hi
+    };
+}
+
+/// Executes an implied or accumulator instruction on its final cycle.
+pub fn exec_imp(cpu: &mut Cpu, op: u8)
+/*    ensures {
+        (op ≡ 0 → cpu.new ≡ cpu.old)
+        × (op ≡ 21 → cpu.new ≡ record cpu.old { a = specs.ops.asl_value cpu.old.a; p = specs.ops.asl_p cpu.old.p cpu.old.a })
+        × (op ≡ 22 → cpu.new ≡ record cpu.old { a = specs.ops.rol_value cpu.old.a (specs.ops.flag_c cpu.old.p); p = specs.ops.rol_p cpu.old.p cpu.old.a (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 23 → cpu.new ≡ record cpu.old { a = specs.ops.lsr_value cpu.old.a; p = specs.ops.lsr_p cpu.old.p cpu.old.a })
+        × (op ≡ 24 → cpu.new ≡ record cpu.old { a = specs.ops.ror_value cpu.old.a (specs.ops.flag_c cpu.old.p); p = specs.ops.ror_p cpu.old.p cpu.old.a (specs.ops.flag_c cpu.old.p) })
+        × (op ≡ 41 → cpu.new ≡ record cpu.old { x = specs.ops.dec_value cpu.old.x; p = specs.ops.set_nz_p cpu.old.p (specs.ops.dec_value cpu.old.x) })
+        × (op ≡ 42 → cpu.new ≡ record cpu.old { y = specs.ops.dec_value cpu.old.y; p = specs.ops.set_nz_p cpu.old.p (specs.ops.dec_value cpu.old.y) })
+        × (op ≡ 43 → cpu.new ≡ record cpu.old { x = specs.ops.inc_value cpu.old.x; p = specs.ops.set_nz_p cpu.old.p (specs.ops.inc_value cpu.old.x) })
+        × (op ≡ 44 → cpu.new ≡ record cpu.old { y = specs.ops.inc_value cpu.old.y; p = specs.ops.set_nz_p cpu.old.p (specs.ops.inc_value cpu.old.y) })
+        × (op ≡ 45 → cpu.new ≡ record cpu.old { x = cpu.old.a; p = specs.ops.set_nz_p cpu.old.p cpu.old.a })
+        × (op ≡ 46 → cpu.new ≡ record cpu.old { y = cpu.old.a; p = specs.ops.set_nz_p cpu.old.p cpu.old.a })
+        × (op ≡ 47 → cpu.new ≡ record cpu.old { x = cpu.old.s; p = specs.ops.set_nz_p cpu.old.p cpu.old.s })
+        × (op ≡ 48 → cpu.new ≡ record cpu.old { a = cpu.old.x; p = specs.ops.set_nz_p cpu.old.p cpu.old.x })
+        × (op ≡ 49 → cpu.new ≡ record cpu.old { s = cpu.old.x })
+        × (op ≡ 50 → cpu.new ≡ record cpu.old { a = cpu.old.y; p = specs.ops.set_nz_p cpu.old.p cpu.old.y })
+        × (op ≡ 51 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 1 false })
+        × (op ≡ 52 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 8 false })
+        × (op ≡ 53 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 4 false })
+        × (op ≡ 54 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 64 false })
+        × (op ≡ 55 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 1 true })
+        × (op ≡ 56 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 8 true })
+        × (op ≡ 57 → cpu.new ≡ record cpu.old { p = specs.ops.with_flag cpu.old.p 4 true })
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match op {
+        decode::OP_NOP => {}
+        decode::OP_ASL => cpu.a = asl(cpu, cpu.a),
+        decode::OP_ROL => cpu.a = rol(cpu, cpu.a),
+        decode::OP_LSR => cpu.a = lsr(cpu, cpu.a),
+        decode::OP_ROR => cpu.a = ror(cpu, cpu.a),
+        decode::OP_DEX => {
+            cpu.x = cpu.x.wrapping_sub(1);
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_DEY => {
+            cpu.y = cpu.y.wrapping_sub(1);
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_INX => {
+            cpu.x = cpu.x.wrapping_add(1);
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_INY => {
+            cpu.y = cpu.y.wrapping_add(1);
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_TAX => {
+            cpu.x = cpu.a;
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_TAY => {
+            cpu.y = cpu.a;
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_TSX => {
+            cpu.x = cpu.s;
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_TXA => {
+            cpu.a = cpu.x;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_TXS => cpu.s = cpu.x,
+        decode::OP_TYA => {
+            cpu.a = cpu.y;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_CLC => set_flag(cpu, FLAG_C, false),
+        decode::OP_CLD => set_flag(cpu, FLAG_D, false),
+        decode::OP_CLI => set_flag(cpu, FLAG_I, false),
+        decode::OP_CLV => set_flag(cpu, FLAG_V, false),
+        decode::OP_SEC => set_flag(cpu, FLAG_C, true),
+        decode::OP_SED => set_flag(cpu, FLAG_D, true),
+        decode::OP_SEI => set_flag(cpu, FLAG_I, true),
+        _ => {}
+    }
+}
+
+/// Evaluates whether a relative branch condition holds.
+pub fn branch_taken(cpu: &Cpu, op: u8) -> bool
+/*    ensures { (62 ≤ op × op ≤ 69) → result ≡ specs.ops.branch_cond op cpu.now.p }*/
+{
+    match op {
+        decode::OP_BPL => (cpu.p & FLAG_N) == 0,
+        decode::OP_BMI => (cpu.p & FLAG_N) != 0,
+        decode::OP_BVC => (cpu.p & FLAG_V) == 0,
+        decode::OP_BVS => (cpu.p & FLAG_V) != 0,
+        decode::OP_BCC => (cpu.p & FLAG_C) == 0,
+        decode::OP_BCS => (cpu.p & FLAG_C) != 0,
+        decode::OP_BNE => (cpu.p & FLAG_Z) == 0,
+        decode::OP_BEQ => (cpu.p & FLAG_Z) != 0,
+        _ => false,
+    }
+}

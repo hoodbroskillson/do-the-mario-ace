@@ -1,0 +1,630 @@
+//! Boards of one game or one multicart, with simple logic of their own. `lone_write.rt` has the
+//! registers and what the CPU sees.
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_051 (11-in-1 Ball Games), from the two boards:
+//!   https://forums.nesdev.org/viewtopic.php?p=233412#p233412 and
+//!   https://forums.nesdev.org/viewtopic.php?p=248952#p248952
+//! - https://www.nesdev.org/wiki/INES_Mapper_055 (BTL-MARIO1-MALEE2)
+//! - https://www.nesdev.org/wiki/INES_Mapper_099 (the Vs. System without a daughterboard)
+//! - https://www.nesdev.org/wiki/INES_Mapper_216 (Magic Jewelry II, Bonza), from its circuit diagram:
+//!   https://forums.nesdev.org/viewtopic.php?p=288068#p288068
+//! - https://www.nesdev.org/wiki/INES_Mapper_233 (42-in-1)
+//! - https://www.nesdev.org/wiki/INES_Mapper_244 (Decathlon), from the tables in the game's own ROM
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_283 (GS-2004, GS-2013)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_329 (Keyboard Transformer), from its circuit diagram:
+//!   http://krzysiobal.com/carts/?action=view&id=488
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_331 (NS03)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_352 (32 KiB games, one after the other at each reset)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_354 (FAM250, 810139C; submapper 1: 810331C)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_360 (Bit Corp's 3150)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_400 (retroUSB's 8-BIT XMAS 2017)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_418 (Highway Star, 821007C), from its circuit diagram:
+//!   https://forums.nesdev.org/viewtopic.php?p=256955#p256955
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_433 (NC-20MB, a 233 with plain mirroring)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_452 (DS-9-27)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_474 (NROM with ROM from $4020 or $4800):
+//!   https://forums.nesdev.org/viewtopic.php?p=288104#p288104 and
+//!   https://www.nesdev.org/wiki/NROM-368
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_515 (Family Noraebang), with its circuit diagram:
+//!   http://krzysiobal.com/carts/?action=view&id=105
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_517 (Kkachi-wa Nolae Chingu)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_551 (a 178 with CHR ROM)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_553 (Sachen 3013)
+//!
+//! Nobody has published how the boards of 53 (Supervision 16-in-1), 170 (Shiko Game Syu), 175 (Kaiser's
+//! 15-in-1), 204, 428, 500, 501 and 502 (multicarts) work: https://www.nesdev.org/wiki/INES_Mapper_053 and the
+//! pages of the others only name the games, and the last three have no page. What is here is what other emulators' answers to test images look like from the
+//! outside, where at least two of them agree. UNPINNED: all of it.
+//#![dialect(Rust)]
+
+use super::{Arrangement, ciram_index, read_chr, write_chr};
+
+const CHR_4K: usize = 4096;
+const CHR_8K: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoneKind {
+    M55,
+    M233,
+    M283,
+    M331,
+    M354,
+    /// Submapper 1, with one more PRG line and a larger range of addresses.
+    M354Wide,
+    M360,
+    M400,
+    M452,
+    M551,
+    M553,
+    M352,
+    M433,
+    /// Submapper 1, of discrete logic.
+    M51,
+    /// The board of the usual image, whose PAL has the mirroring and the PRG mode in other bits.
+    M51Pal,
+    /// NROM-383, and NROM-368, which is submapper 1.
+    M474,
+    M474Short,
+    M418,
+    M216,
+    M244,
+    M329,
+    M515,
+    M517,
+    M53,
+    M170,
+    M175,
+    M204,
+    M428,
+    /// UNROM, AxROM, or either and more, behind the same two outer registers.
+    M500,
+    M501,
+    M502,
+    /// ROMs in the sockets of the Vs. System's own board.
+    M99,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lone {
+    pub kind: LoneKind,
+    /// `lone_write.rt` says which is which. Register 15 is 1 if the header has horizontal
+    /// mirroring.
+    pub regs: [u8; 16],
+    /// The PPU's A12, for 331.
+    pub a12: bool,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn lone_kind(mapper: u16, submapper: u8) -> Option<LoneKind>
+/*    ensures sem { result ≡ specs.lone_kind mapper submapper }*/
+{
+    match mapper {
+        // The usual image ends with Double Dribble, as the cartridge with the PAL does. UNPINNED:
+        // that submapper 1, whose board is marked 850828C, is like the 820718C of the forum.
+        51 => Some(if submapper == 1 { LoneKind::M51 } else { LoneKind::M51Pal }),
+        53 => Some(LoneKind::M53),
+        55 => Some(LoneKind::M55),
+        99 => Some(LoneKind::M99),
+        170 => Some(LoneKind::M170),
+        175 => Some(LoneKind::M175),
+        204 => Some(LoneKind::M204),
+        216 => Some(LoneKind::M216),
+        233 => Some(LoneKind::M233),
+        244 => Some(LoneKind::M244),
+        283 => Some(LoneKind::M283),
+        329 => Some(LoneKind::M329),
+        // 130 is a second number: https://www.nesdev.org/wiki/INES_Mapper_130
+        130 | 331 => Some(LoneKind::M331),
+        352 => Some(LoneKind::M352),
+        354 => Some(if submapper == 1 { LoneKind::M354Wide } else { LoneKind::M354 }),
+        360 => Some(LoneKind::M360),
+        400 => Some(LoneKind::M400),
+        418 => Some(LoneKind::M418),
+        428 => Some(LoneKind::M428),
+        433 => Some(LoneKind::M433),
+        452 => Some(LoneKind::M452),
+        474 => Some(if submapper == 1 { LoneKind::M474Short } else { LoneKind::M474 }),
+        500 => Some(LoneKind::M500),
+        501 => Some(LoneKind::M501),
+        502 => Some(LoneKind::M502),
+        515 => Some(LoneKind::M515),
+        517 => Some(LoneKind::M517),
+        551 => Some(LoneKind::M551),
+        553 => Some(LoneKind::M553),
+        _ => None,
+    }
+}
+
+impl Lone {
+    /// UNPINNED: 0 in the registers of all but 354, whose page says so; and that 360's five
+    /// switches are off. 51 starts in the mode with 32 KiB banks.
+    pub fn new(kind: LoneKind, horizontal: bool) -> Lone
+/*        ensures sem { result ≡ specs.lone_new kind horizontal }*/
+    {
+        let wired: u8 = if horizontal { 1 } else { 0 };
+        let first: u8 = match kind { LoneKind::M51 | LoneKind::M51Pal => 2, _ => 0 };
+        Lone { kind, regs: [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired], a12: false }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+/*        requires inside { index < 16 }*/
+/*        ensures sem { result ≡ specs.lone_reg self.now index }*/
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+/*        requires inside { index < 16 }*/
+/*        ensures small { result < 256 }*/
+/*        ensures sem { result ≡ specs.lone_reg self.now index }*/
+    {
+        self.byte(index) as usize
+    }
+
+    // ---- PRG ROM, in 16 KiB pages ----
+
+    /// 51: 32 KiB, or UNROM within 128 KiB, for which one more bit picks a half.
+    fn prg_51(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_51 self.now half }*/
+    {
+        let bank = (self.reg(1) & 0x0F) << 1;
+        let odd = match self.kind {
+            LoneKind::M51Pal => (self.reg(1) >> 4) & 0x01,
+            _ => (self.reg(0) >> 4) & 0x01,
+        };
+        if (self.reg(0) & 0x02) != 0 {
+            bank + half
+        } else if half == 0 {
+            bank + odd
+        } else {
+            (bank & 0x18) + 0x07
+        }
+    }
+
+    /// 51's 8 KiB page at $6000, in the second half of its 512 KiB.
+    pub fn low_page_51(&self) -> usize
+/*        ensures sem { result ≡ specs.lone_low_page_51 self.now }*/
+    {
+        if (self.reg(0) & 0x02) != 0 {
+            0x23 + ((self.reg(1) & 0x07) << 2)
+        } else {
+            0x2F + ((self.reg(1) & 0x04) << 2)
+        }
+    }
+
+    fn prg_233(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_233 self.now half }*/
+    {
+        let page = self.reg(0) & 0x1F;
+        if (self.reg(0) & 0x20) != 0 { page } else { (page & 0x1E) + half }
+    }
+
+    /// The game's PRG bank comes from the register of the pattern table that the PPU last had on
+    /// its bus.
+    fn prg_331(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_331 self.now half }*/
+    {
+        let page = (if self.a12 { self.reg(1) } else { self.reg(0) }) & 0x07;
+        let inner = if (self.reg(2) & 0x08) != 0 {
+            (page & 0x06) + half
+        } else if half == 0 {
+            page
+        } else {
+            0x07
+        };
+        ((self.reg(2) & 0x03) << 3) + inner
+    }
+
+    /// The bank that 354's latch names, before its mode.
+    pub fn base_354(&self) -> usize
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_base_354 self.now }*/
+    {
+        let a21 = match self.kind {
+            LoneKind::M354Wide => (self.reg(1) & 0x20) << 2,
+            _ => 0,
+        };
+        a21 + ((self.reg(1) & 0x10) << 2) + (self.reg(0) & 0x3F)
+    }
+
+    /// Modes 2 and 6 have 8 KiB four times over: see `prg_page`.
+    fn prg_354(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_354 self.now half }*/
+    {
+        let base = self.base_354();
+        match self.reg(1) & 0x07 {
+            0 | 4 => (base & 0xFE) + half,
+            1 => if half == 0 { base } else { (base & 0xF8) + 0x07 },
+            5 => (base & 0xF8) + 0x06 + half,
+            _ => base,
+        }
+    }
+
+    fn prg_400(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_400 self.now half }*/
+    {
+        if half == 0 { (self.reg(1) & 0xF8) + (self.reg(0) & 0x07) } else { (self.reg(2) & 0xF8) + 0x07 }
+    }
+
+    fn prg_551(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_551 self.now half }*/
+    {
+        let low = self.reg(1) & 0x07;
+        let inner = match (self.reg(0) >> 1) & 0x03 {
+            0 => (low & 0x06) + half,
+            1 => if half == 0 { low } else { 0x07 },
+            2 => low,
+            _ => if half == 0 { low } else { 0x06 + (low & 0x01) },
+        };
+        (self.reg(2) << 3) + inner
+    }
+
+    /// 244's 32 KiB bank. The game writes a byte from a table of its own, which has the four banks in
+    /// each of the four keys that bits 4 and 5 name: bit 5 crosses the two lines, bit 4 inverts them.
+    fn prg_244(&self) -> usize
+/*        ensures small { result < 4 }*/
+/*        ensures sem { result ≡ specs.lone_prg_244 self.now }*/
+    {
+        let first = self.reg(0) & 0x01;
+        let second = (self.reg(0) >> 1) & 0x01;
+        let crossed = (self.reg(0) & 0x20) != 0;
+        let value = if crossed { first * 2 + second } else { second * 2 + first };
+        if (self.reg(0) & 0x10) != 0 { 3 - value } else { value }
+    }
+
+    /// 53: UNROM within 128 KiB of the games' ROM, or the menu, a chip of 32 KiB that follows 2 MiB of games
+    /// in the image.
+    fn prg_53(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_53 self.now half }*/
+    {
+        if (self.reg(0) & 0x10) == 0 {
+            0x80 + half
+        } else {
+            ((self.reg(0) & 0x0F) << 3) + (if half == 0 { self.reg(1) & 0x07 } else { 0x07 })
+        }
+    }
+
+    /// 204's bank, for PRG and CHR: the last two are one game of 32 KiB.
+    fn bank_204(&self) -> usize
+/*        ensures small { result < 7 }*/
+/*        ensures sem { result ≡ specs.lone_bank_204 self.now }*/
+    {
+        let bank = self.reg(0) & 0x07;
+        if bank >= 6 { 6 } else { bank }
+    }
+
+    /// 428: 16 KiB twice or 32 KiB.
+    fn prg_428(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_428 self.now half }*/
+    {
+        let bank = self.reg(1) >> 5;
+        if (self.reg(1) & 0x10) != 0 { (bank & 0x06) + half } else { bank }
+    }
+
+    /// The lines that the game's latch has for 16 KiB banks: 502 gives a game 128 KiB to 1 MiB.
+    fn lines_500(&self) -> usize
+/*        ensures small { result < 64 }*/
+/*        ensures sem { result ≡ specs.lone_lines_500 self.now }*/
+    {
+        match self.kind {
+            LoneKind::M501 => 0x0F,
+            LoneKind::M502 => match (self.reg(2) >> 4) & 0x03 {
+                0 => 0x07,
+                1 => 0x0F,
+                2 => 0x1F,
+                _ => 0x3F,
+            },
+            _ => 0x07,
+        }
+    }
+
+    /// Whether a game of 500 to 502 has 32 KiB banks: 502's register says so.
+    fn wide_500(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_wide_500 self.now }*/
+    {
+        match self.kind {
+            LoneKind::M501 => true,
+            LoneKind::M502 => (self.reg(2) & 0x06) != 0,
+            _ => false,
+        }
+    }
+
+    /// 500 to 502: the outer register counts 128 KiB, and the game's bank is added to that. UNPINNED: that the
+    /// register has four bits; one emulator has more.
+    fn prg_500(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_500 self.now half }*/
+    {
+        let outer = (self.reg(1) & 0x0F) << 3;
+        let lines = self.lines_500();
+        if self.wide_500() {
+            outer + ((self.reg(0) & (lines >> 1)) << 1) + half
+        } else if half == 0 {
+            outer + (self.reg(0) & lines)
+        } else {
+            outer + lines
+        }
+    }
+
+    /// The 16 KiB page of PRG ROM at $8000 or $C000. 452 has `page_452`, and 515 `page_515`.
+    fn prg_bank(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures small { result < 4096 }*/
+/*        ensures sem { result ≡ specs.lone_prg_bank self.now half }*/
+    {
+        match self.kind {
+            LoneKind::M51 | LoneKind::M51Pal => self.prg_51(half),
+            LoneKind::M55 => half,
+            LoneKind::M99 => half,
+            LoneKind::M216 => (self.reg(0) & 0x01) * 2 + half,
+            LoneKind::M233 | LoneKind::M433 => self.prg_233(half),
+            LoneKind::M244 => self.prg_244() * 2 + half,
+            LoneKind::M283 | LoneKind::M352 => (self.reg(0) << 1) + half,
+            LoneKind::M331 => self.prg_331(half),
+            LoneKind::M354 | LoneKind::M354Wide => self.prg_354(half),
+            LoneKind::M360 => if self.reg(0) == 0 { half } else { self.reg(0) },
+            LoneKind::M400 => self.prg_400(half),
+            LoneKind::M418 => if half == 0 { (self.reg(0) >> 1) & 0x07 } else { 7 },
+            LoneKind::M551 => self.prg_551(half),
+            // UNPINNED: that the register has six bits, as in the parts list of a like cartridge:
+            // http://krzysiobal.com/carts/?action=view&id=104
+            LoneKind::M517 => if half == 0 { self.reg(0) & 0x3F } else { 0x3F },
+            LoneKind::M329 => half,
+            LoneKind::M452 | LoneKind::M515 | LoneKind::M553 => 0,
+            LoneKind::M474 | LoneKind::M474Short => half + 1,
+            LoneKind::M53 => self.prg_53(half),
+            LoneKind::M170 => half,
+            LoneKind::M175 => self.reg(1),
+            LoneKind::M204 => if self.bank_204() == 6 { 6 + half } else { self.bank_204() },
+            LoneKind::M428 => self.prg_428(half),
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => self.prg_500(half),
+        }
+    }
+
+    /// 452's 8 KiB page in `slot`: one bank and the first, one page four times, or four pages.
+    fn page_452(&self, slot: usize) -> usize
+/*        requires inside { slot < 4 }*/
+/*        ensures sem { result ≡ specs.lone_page_452 self.now slot }*/
+    {
+        let mode = self.reg(0);
+        let page = self.reg(1);
+        let even = page & 0xFE;
+        if (mode & 0x08) != 0 {
+            let first = even | slot;
+            if slot == 3 && (mode & 0x04) != 0 { first | (if (mode & 0x40) != 0 { 0x0C } else { 0x04 }) } else { first }
+        } else if (mode & 0x02) != 0 {
+            page
+        } else if slot < 2 {
+            even + slot
+        } else {
+            slot - 2
+        }
+    }
+
+    /// Whether 452 shows its RAM in place of ROM in `slot`.
+    pub fn shows_ram(&self, slot: usize) -> bool
+/*        requires inside { slot < 4 }*/
+/*        ensures sem { result ≡ specs.lone_shows_ram self.now slot }*/
+    {
+        let place = (self.reg(0) >> 4) & 0x03;
+        match self.kind {
+            // In the mode with one page four times, the RAM is there twice.
+            LoneKind::M452 => slot == place || ((self.reg(0) & 0x0A) == 0x02 && (slot & 0x01) == (place & 0x01)),
+            _ => false,
+        }
+    }
+
+    /// Whether 354's latch picks the 8 KiB half of its bank.
+    pub fn picks_half(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_picks_half self.now }*/
+    {
+        match self.kind {
+            LoneKind::M354 | LoneKind::M354Wide => (self.reg(1) & 0x03) == 0x02,
+            _ => false,
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in `slot`, 0 for $8000 to 3 for $E000.
+    pub fn prg_page(&self, slot: usize) -> usize
+/*        requires inside { slot < 4 }*/
+/*        ensures sem { result ≡ specs.lone_prg_page self.now slot }*/
+    {
+        let line = if self.picks_half() { self.reg(0) >> 7 } else { slot & 0x01 };
+        match self.kind {
+            LoneKind::M452 => self.page_452(slot),
+            _ => self.prg_bank(slot >> 1) * 2 + line,
+        }
+    }
+
+    // ---- CHR ----
+
+    /// 244's 8 KiB bank of CHR, from a second table of the game's: keys 0 to 5 are the six orders of
+    /// three lines, and 6 inverts them. UNPINNED: that 7 does as well, for the game doesn't use it.
+    fn chr_244(&self) -> usize
+/*        ensures small { result < 8 }*/
+/*        ensures sem { result ≡ specs.lone_chr_244 self.now }*/
+    {
+        let first = self.reg(1) & 0x01;
+        let second = (self.reg(1) >> 1) & 0x01;
+        let third = (self.reg(1) >> 2) & 0x01;
+        match (self.reg(1) >> 4) & 0x07 {
+            0 => third * 4 + second * 2 + first,
+            1 => third * 4 + first * 2 + second,
+            2 => second * 4 + third * 2 + first,
+            3 => first * 4 + third * 2 + second,
+            4 => first * 4 + second * 2 + third,
+            5 => second * 4 + first * 2 + third,
+            _ => 7 - (third * 4 + second * 2 + first),
+        }
+    }
+
+    /// 428's 8 KiB bank of CHR, in which the latch can have the lower two lines.
+    fn chr_428(&self) -> usize
+/*        ensures small { result < 8 }*/
+/*        ensures sem { result ≡ specs.lone_chr_428 self.now }*/
+    {
+        let first = if (self.reg(2) & 0x40) != 0 { self.reg(0) & 0x01 } else { self.reg(1) & 0x01 };
+        let second = if (self.reg(2) & 0x80) != 0 { self.reg(0) & 0x02 } else { self.reg(1) & 0x02 };
+        (self.reg(1) & 0x04) + second + first
+    }
+
+    /// The 4 KiB page of CHR at $0000 or $1000. UNPINNED: that 360's switches pick a CHR bank of
+    /// the same number.
+    pub fn chr_page(&self, half: usize) -> usize
+/*        requires inside { half < 2 }*/
+/*        ensures sem { result ≡ specs.lone_chr_page self.now half }*/
+    {
+        match self.kind {
+            LoneKind::M216 => ((self.reg(0) >> 1) & 0x07) * 2 + half,
+            LoneKind::M244 => self.chr_244() * 2 + half,
+            LoneKind::M331 => {
+                let page = (if half == 0 { self.reg(0) } else { self.reg(1) }) >> 3;
+                ((self.reg(2) & 0x03) << 5) + page
+            }
+            LoneKind::M352 | LoneKind::M360 | LoneKind::M99 => (self.reg(0) << 1) + half,
+            LoneKind::M400 => ((self.reg(0) & 0x60) >> 4) + half,
+            LoneKind::M551 => (self.reg(3) << 1) + half,
+            LoneKind::M175 => (self.reg(1) << 1) + half,
+            LoneKind::M204 => (self.bank_204() << 1) + half,
+            LoneKind::M428 => (self.chr_428() << 1) + half,
+            _ => half,
+        }
+    }
+
+    fn chr_protected(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_chr_protected self.now }*/
+    {
+        match self.kind {
+            LoneKind::M354 | LoneKind::M354Wide => (self.reg(1) & 0x08) != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether 99 selects its second CHR socket, and an image with `len` bytes has nothing for it.
+    fn chr_missing(&self, len: usize) -> bool
+/*        ensures sem { result ≡ specs.lone_chr_missing self.now len }*/
+    {
+        match self.kind {
+            LoneKind::M99 => self.reg(0) != 0 && len == CHR_8K,
+            _ => false,
+        }
+    }
+
+    /// Where there is no memory, the PPU reads the low byte of the address, which was on the same lines:
+    /// https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+/*        ensures sem { result ≡ specs.lone_ppu_read_chr self.now chr.now chr_ram.now addr }*/
+    {
+        if self.chr_missing(chr.len()) {
+            return (addr & 0x00FF) as u8;
+        }
+        read_chr(chr, chr_ram, CHR_4K, self.chr_page(((addr as usize) >> 12) & 0x01), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { chr_ram.new ≡ specs.lone_ppu_write_chr self.now chr.now chr_ram.old addr «data» }*/
+    {
+        if !self.chr_protected() {
+            write_chr(chr, chr_ram, CHR_4K, self.chr_page(((addr as usize) >> 12) & 0x01), addr, data);
+        }
+    }
+
+    // ---- Nametables ----
+
+    fn mirrors_horizontal(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_mirrors_horizontal self.now }*/
+    {
+        match self.kind {
+            // The mode with an odd half has no use for 32 KiB banks; and the last 128 KiB.
+            LoneKind::M51 => (self.reg(0) & 0x12) == 0x12 || (self.reg(1) & 0x0C) == 0x0C,
+            LoneKind::M51Pal | LoneKind::M204 => (self.reg(0) & 0x10) != 0,
+            LoneKind::M53 => (self.reg(0) & 0x20) != 0,
+            LoneKind::M175 => (self.reg(2) & 0x04) != 0,
+            LoneKind::M428 => (self.reg(1) & 0x08) != 0,
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => (self.reg(2) & 0x01) == 0,
+            LoneKind::M331 => (self.reg(2) & 0x04) != 0,
+            LoneKind::M354 | LoneKind::M354Wide | LoneKind::M433 => (self.reg(0) & 0x40) != 0,
+            LoneKind::M360 => (self.reg(0) & 0x10) != 0,
+            LoneKind::M400 => (self.reg(2) & 0x20) != 0,
+            LoneKind::M418 => (self.reg(1) & 0x01) != 0,
+            LoneKind::M452 => (self.reg(0) & 0x01) != 0,
+            _ => self.reg(15) != 0,
+        }
+    }
+
+    /// Whether the game's latch picks one nametable for all four, by its bit 4 as on AxROM.
+    fn one_screen(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_one_screen self.now }*/
+    {
+        match self.kind {
+            LoneKind::M501 => true,
+            LoneKind::M502 => (self.reg(2) & 0x02) != 0,
+            _ => false,
+        }
+    }
+
+    /// The nearest named arrangement: `ciram_index` is what the console uses.
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.lone_arrangement self.now }*/
+    {
+        let horizontal = self.mirrors_horizontal();
+        if self.one_screen() {
+            return if (self.reg(0) & 0x10) != 0 { Arrangement::SingleUpper } else { Arrangement::SingleLower };
+        }
+        match self.kind {
+            LoneKind::M233 => match self.reg(0) >> 6 {
+                0 => Arrangement::SingleLower,
+                1 => Arrangement::Vertical,
+                2 => Arrangement::Horizontal,
+                _ => Arrangement::SingleUpper,
+            },
+            _ => if horizontal { Arrangement::Horizontal } else { Arrangement::Vertical },
+        }
+    }
+
+    /// Whether three of the nametables are the same one: 233's mode 0.
+    fn three_alike(&self) -> bool
+/*        ensures sem { result ≡ specs.lone_three_alike self.now }*/
+    {
+        match self.kind {
+            LoneKind::M233 => (self.reg(0) >> 6) == 0,
+            _ => false,
+        }
+    }
+
+    /// Where a nametable address falls in the console's 2 KiB.
+    pub fn ciram_index(&self, addr: u16) -> usize
+/*        ensures inside { result < 2048 }*/
+/*        ensures sem { result ≡ specs.lone_ciram_index self.now addr }*/
+    {
+        if self.three_alike() {
+            let high: usize = if (addr & 0x0C00) == 0x0C00 { 0x400 } else { 0 };
+            high + ((addr as usize) & 0x03FF)
+        } else {
+            ciram_index(self.arrangement(), addr)
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.lone_ppu_addr self.old addr }*/
+    {
+        self.a12 = (addr & 0x1000) != 0;
+    }
+}

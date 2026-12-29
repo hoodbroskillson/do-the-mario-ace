@@ -1,0 +1,574 @@
+//! Nintendo MMC5 / ExROM (iNES mapper 5): flexible 8/16/32 KiB PRG banking
+//! (ROM and banked RAM), PRG RAM write protection, 1/2/4/8 KiB CHR banking with
+//! separate sprite (Set A, `$5120-$5127`) and background (Set B, `$5128-$512B`)
+//! register sets plus `$5130` upper bits, 1 KiB internal ExRAM modes 0–3
+//! (including ExGrafix mode 1 extended attributes and per-tile 4 KiB CHR banks),
+//! per-quadrant nametable mapping (`$5105`), fill mode (`$5106-$5107`),
+//! unsigned 8x8→16 multiplier (`$5205-$5206`), scanline IRQ (`$5203-$5204`),
+//! and PPU bus snooping (`$2000`/`$2001` writes and PPU `/RD` scanline/fetch
+//! detection).
+//!
+//! `Cart::vram` has 1028 bytes for this, and what `mmc5_sound.rt` needs behind them:
+//! - `vram[0..1024]`: 1 KiB internal ExRAM (`$5C00-$5FFF`).
+//! - `vram[1024]`: `$5204` bit 7 (`irq_pending`, nonzero = pending).
+//! - `vram[1025]`: snooped `$2000` bit 5 (bit 0: 8x16 sprites) and, with them, which set of CHR
+//!   registers was written last (bit 1: `$5128-$512B`).
+//! - `vram[1026]`: snooped `$2001` bits 3|4 (rendering enable, nonzero = enabled).
+//! - `vram[1027]`: `$5204` bit 6 (`in_frame`, nonzero = in frame).
+//! Storing these 4 bus-latch flags in `Cart::vram[1024..1028]` allows CPU-bus
+//! read-clear (`$5204`, `$FFFA`/`$FFFB`) and `$2000`/`$2001` snooping without
+//! mutating `Cart::board` on bus paths where R1 theorems require `.board`
+//! identity (see `briefs/mmc5-interface.md`).
+//!
+//! This file has the registers and the CPU's side; `mmc5_ppu.rt` follows the PPU's reads and makes
+//! the substitutions; `mmc5_sound.rt` has the sound (`$5000-$5015`). The timer and the ports that only
+//! the later MMC5A has (`$5207-$520A`, `$5800-$5BFF`) are not implemented.
+//!
+//! https://www.nesdev.org/wiki/MMC5
+//#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset};
+
+const PRG_8K: usize = 8192;
+pub const EXRAM_LEN: usize = 1024;
+pub const VRAM_IRQ_PENDING: usize = 1024;
+pub const VRAM_SPRITE_8X16: usize = 1025;
+pub const VRAM_RENDERING: usize = 1026;
+pub const VRAM_IN_FRAME: usize = 1027;
+
+pub fn vram_byte(vram: &[u8], idx: usize) -> u8
+/*    ensures sem { result ≡ specs.mmc5_vram_byte vram.now idx }*/
+{
+    if idx < vram.len() {
+        vram[idx]
+    } else {
+        0
+    }
+}
+
+pub fn vram_flag(vram: &[u8], idx: usize) -> bool
+/*    ensures sem { result ≡ specs.mmc5_vram_flag vram.now idx }*/
+{
+    vram_byte(vram, idx) != 0
+}
+
+pub fn set_vram_flag(vram: &mut [u8], idx: usize, val: u8)
+/*    ensures sem { vram.new ≡ specs.mmc5_set_vram_flag vram.old idx «val» }*/
+{
+    if idx < vram.len() {
+        vram[idx] = val;
+    }
+}
+
+/// CPU-read side effects for MMC5: reading `$5204` clears IRQ pending (bit 7),
+/// and reading the NMI vector (`$FFFA`/`$FFFB`) clears `in_frame`. It leaves a pending interrupt
+/// pending: only `$5204`, or the next frame's first line, clears that (`cpu_clock`).
+/// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+/// https://forums.nesdev.org/viewtopic.php?p=226745#p226745
+pub fn cpu_read_vram(vram: &mut [u8], addr: u16)
+/*    ensures sem { vram.new ≡ specs.mmc5_cpu_read_vram vram.old addr }*/
+{
+    if addr == 0x5204 {
+        set_vram_flag(vram, VRAM_IRQ_PENDING, 0);
+    } else if addr == 0xFFFA || addr == 0xFFFB {
+        set_vram_flag(vram, VRAM_IN_FRAME, 0);
+    }
+}
+
+/// CPU-bus snooping of fully decoded `$2000` (PPUCTRL bit 5 = 8x16 sprites) and
+/// `$2001` (PPUMASK bits 3|4 = rendering enable, without which nothing is substituted).
+/// Mirrors `$2008..=$3FFF` are ignored. 8x8 sprites put the first set of CHR registers back in use.
+/// Writing `$2001` has no effect on the "in frame" flag, the line counter or the interrupt, as was
+/// measured on the chip: https://forums.nesdev.org/viewtopic.php?p=234452#p234452
+/// An OAM DMA ($4014) ends the frame, whatever page it names.
+/// https://www.nesdev.org/wiki/MMC5#NES_internal_state_monitoring
+/// https://github.com/benboldtumd/mmc5-decap (scanline detection)
+pub fn snoop_vram(vram: &mut [u8], addr: u16, data: u8)
+/*    ensures sem { vram.new ≡ specs.mmc5_snoop_vram vram.old addr «data» }*/
+{
+    if addr == 0x2000 {
+        let big = vram_byte(vram, VRAM_SPRITE_8X16);
+        set_vram_flag(vram, VRAM_SPRITE_8X16, if (data & 0x20) != 0 { big | 1 } else { 0 });
+    } else if addr == 0x2001 {
+        set_vram_flag(vram, VRAM_RENDERING, if (data & 0x18) != 0 { 1 } else { 0 });
+    } else if addr == 0x4014 {
+        set_vram_flag(vram, VRAM_IN_FRAME, 0);
+    }
+}
+
+/// Notes which set of CHR registers `addr` belongs to. The second one can only be the last written
+/// while sprites are 8x16.
+/// https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+/// https://forums.nesdev.org/viewtopic.php?p=229375#p229375
+fn note_chr_set(vram: &mut [u8], addr: u16)
+/*    ensures sem { vram.new ≡ specs.mmc5_note_chr_set vram.old addr }*/
+{
+    let big = vram_byte(vram, VRAM_SPRITE_8X16) & 1;
+    if addr >= 0x5120 && addr <= 0x5127 {
+        set_vram_flag(vram, VRAM_SPRITE_8X16, big);
+    } else if addr >= 0x5128 && addr <= 0x512B {
+        set_vram_flag(vram, VRAM_SPRITE_8X16, big * 3);
+    }
+}
+
+/// Whether PRG RAM of `len` bytes answers in `bank`. The chip has two chip selects, and bit 2 of the
+/// bank tells which one goes low; boards with one RAM of 8 or 32 KiB use only the first.
+/// https://www.nesdev.org/wiki/MMC5#PRG-RAM_configurations
+fn ram_answers(len: usize, bank: usize) -> bool
+/*    ensures sem { result ≡ specs.mmc5_ram_answers len bank }*/
+{
+    if len == 0 {
+        false
+    } else if len <= 8192 || len == 32768 {
+        (bank & 4) == 0
+    } else {
+        true
+    }
+}
+
+/// The 8 KiB page of PRG RAM that `bank` is: two chips of 8 KiB make 16 KiB, so there bit 2 counts;
+/// two of 32 KiB, or one of 128 KiB, have every page in order.
+/// https://www.nesdev.org/wiki/MMC5#PRG-RAM_configurations
+fn ram_page(len: usize, bank: usize) -> usize
+/*    ensures sem { result ≡ specs.mmc5_ram_page len bank }*/
+{
+    if len == 16384 {
+        (bank >> 2) & 1
+    } else {
+        bank & 0x0F
+    }
+}
+
+fn read_ram(prg_ram: &[u8], bank: usize, addr: u16) -> Option<u8>
+/*    ensures sem { result ≡ specs.mmc5_read_ram prg_ram.now bank addr }*/
+{
+    if ram_answers(prg_ram.len(), bank) {
+        Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, ram_page(prg_ram.len(), bank), addr)])
+    } else {
+        None
+    }
+}
+
+fn write_ram(prg_ram: &mut [u8], bank: usize, addr: u16, data: u8)
+/*    ensures sem { prg_ram.new ≡ specs.mmc5_write_ram prg_ram.old bank addr «data» }*/
+{
+    if ram_answers(prg_ram.len(), bank) {
+        let idx = bank_offset(prg_ram.len(), PRG_8K, ram_page(prg_ram.len(), bank), addr);
+        prg_ram[idx] = data;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc5 {
+    /// `$5100`: PRG banking mode (0 = 32K, 1 = 16K+16K, 2 = 16K+8K+8K, 3 = four 8K).
+    /// https://www.nesdev.org/wiki/MMC5#PRG_mode_.28.245100.29
+    pub prg_mode: u8,
+    /// `$5101`: CHR banking mode (0 = 8K, 1 = 4K, 2 = 2K, 3 = 1K).
+    /// https://www.nesdev.org/wiki/MMC5#CHR_mode_.28.245101.29
+    pub chr_mode: u8,
+    /// `$5102`: PRG RAM protect 1 (bits 1..0 must be `%10` to allow writes).
+    /// https://www.nesdev.org/wiki/MMC5#PRG_RAM_Protect_1_.28.245102.29
+    pub prg_ram_protect1: u8,
+    /// `$5103`: PRG RAM protect 2 (bits 1..0 must be `%01` to allow writes).
+    /// https://www.nesdev.org/wiki/MMC5#PRG_RAM_Protect_2_.28.245103.29
+    pub prg_ram_protect2: u8,
+    /// `$5104`: Internal extended RAM mode (0..=3).
+    /// https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+    pub exram_mode: u8,
+    /// `$5105`: Nametable mapping (2 bits per quadrant: 0=CIRAM0, 1=CIRAM1, 2=ExRAM, 3=Fill).
+    /// https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+    pub nt_map: u8,
+    /// `$5106`: Fill-mode tile index.
+    /// https://www.nesdev.org/wiki/MMC5#Fill-mode_tile_.28.245106.29
+    pub fill_tile: u8,
+    /// `$5107`: Fill-mode attribute palette (bits 1..0).
+    /// https://www.nesdev.org/wiki/MMC5#Fill-mode_color_.28.245107.29
+    pub fill_color: u8,
+    /// `$5113`: 8 KiB PRG RAM bank at `$6000-$7FFF` (bits 3..0; `ram_page`).
+    /// https://www.nesdev.org/wiki/MMC5#PRG_Bankswitching_.28.245113-.245117.29
+    pub prg_ram_bank: u8,
+    /// `$5114-$5117`: PRG bank registers (bit 7: 0=RAM, 1=ROM; `$5117` bit 7 forced to 1).
+    /// https://www.nesdev.org/wiki/MMC5#PRG_Bankswitching_.28.245113-.245117.29
+    pub prg_banks: [u8; 4],
+    /// `$5120-$5127` (0..8, Set A / sprites) and `$5128-$512B` (8..12, Set B / BG): the low 8
+    /// bits of each ten-bit register. A register holds the bank in 1 KiB steps, made with the CHR
+    /// mode there was when it was written (`chr_value`).
+    /// https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+    pub chr_lo: [u8; 12],
+    /// The upper 2 bits of each of those registers.
+    pub chr_hi_latched: [u8; 12],
+    /// `$5130`: Upper CHR bank bits (bits 1..0).
+    /// https://www.nesdev.org/wiki/MMC5#Upper_CHR_Bank_bits_.28.245130.29
+    pub chr_hi: u8,
+    /// `$5200`: vertical split (bit 7: on; bit 6: at the right; bits 4-0: the tile where it changes).
+    /// https://www.nesdev.org/wiki/MMC5#Vertical_Split_Mode_.28.245200.29
+    pub split_mode: u8,
+    /// `$5201`: the line of the split's nametable that is at the top of the picture.
+    pub split_scroll: u8,
+    /// `$5202`: the 4 KiB CHR bank of the split's tiles.
+    pub split_bank: u8,
+    /// `$5203`: IRQ scanline compare target (0 disables IRQ firing).
+    /// https://www.nesdev.org/wiki/MMC5#IRQ_Scanline_Compare_Value_.28.245203.29
+    pub irq_scanline: u8,
+    /// `$5204` bit 7 (write): Scanline IRQ enable.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+    pub irq_enabled: bool,
+    /// Internal scanline counter while in-frame.
+    pub scanline_counter: u8,
+    /// `$5205`: Unsigned 8-bit multiplicand (low byte of product on read).
+    /// https://www.nesdev.org/wiki/MMC5#Unsigned_8x8_to_16_Multiplier_.28.245205-.245206.29
+    pub mult_a: u8,
+    /// `$5206`: Unsigned 8-bit multiplier (high byte of product on read).
+    pub mult_b: u8,
+    /// Last PPU `/RD` address in `$2000-$2FFF` (0 when none), for scanline detection.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+    pub last_nt_addr: u16,
+    /// Consecutive PPU `/RD` reads from `last_nt_addr` (0..=3).
+    pub nt_match_count: u8,
+    /// CPU M2 cycles elapsed without a PPU `/RD` read (0..=3; 3 clears `in_frame`).
+    pub m2_idle: u8,
+    /// Counts the PPU's reads in a line: tile `t`'s nametable byte is number `4 * t + 2`
+    /// (`mmc5_ppu.rt`).
+    pub fetch: u8,
+    /// Whether reads count: not from the end of tile 1 to the start of the next line.
+    pub counting: bool,
+    /// The reads now counted are for the background, not for sprites.
+    pub background: bool,
+    /// `background` after the last three reads (bit 0: the latest).
+    pub shown: u8,
+    /// This line has come to the tile where the split changes.
+    pub split_reached: bool,
+    /// Whether the last two reads were in the split (bit 0: the latest).
+    pub split_pipe: u8,
+    /// The line of the split's nametable.
+    pub split_line: u8,
+    /// The ExRAM byte that belonged to the last nametable byte.
+    /// https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+    pub ext: u8,
+/*    ghost prg_mode_ok: { prg_mode ≤ 3 },*/
+/*    ghost chr_mode_ok: { chr_mode ≤ 3 },*/
+/*    ghost prg_ram_protect1_ok: { prg_ram_protect1 ≤ 3 },*/
+/*    ghost prg_ram_protect2_ok: { prg_ram_protect2 ≤ 3 },*/
+/*    ghost exram_mode_ok: { exram_mode ≤ 3 },*/
+/*    ghost fill_color_ok: { fill_color ≤ 3 },*/
+/*    ghost prg_ram_bank_ok: { prg_ram_bank ≤ 15 },*/
+/*    ghost chr_hi_ok: { chr_hi ≤ 3 },*/
+/*    ghost last_nt_addr_ok: { last_nt_addr ≤ 16383 },*/
+/*    ghost nt_match_count_ok: { nt_match_count ≤ 3 },*/
+/*    ghost m2_idle_ok: { m2_idle ≤ 3 },*/
+/*    ghost shown_ok: { shown ≤ 7 },*/
+/*    ghost split_pipe_ok: { split_pipe ≤ 3 },*/
+}
+
+impl Mmc5 {
+    /// The registers that the chip's reset detection sets start with those values (`reset`).
+    /// UNPINNED: the others, and what follows the PPU's reads, start with 0; the factors with `$FF`,
+    /// and `background` as every frame leaves it.
+    pub fn new() -> Mmc5
+/*        ensures sem { result ≡ specs.mmc5_new }*/
+    {
+        Mmc5 {
+            prg_mode: 3,
+            chr_mode: 0,
+            prg_ram_protect1: 1,
+            prg_ram_protect2: 2,
+            exram_mode: 3,
+            nt_map: 0,
+            fill_tile: 0,
+            fill_color: 0,
+            prg_ram_bank: 0,
+            prg_banks: [0xFF; 4],
+            chr_lo: [0; 12],
+            chr_hi_latched: [0; 12],
+            chr_hi: 0,
+            split_mode: 0,
+            split_scroll: 0,
+            split_bank: 0,
+            irq_scanline: 0,
+            irq_enabled: false,
+            scanline_counter: 0,
+            // Power-on multiplier operands `$FF * $FF = $FE01` (UNPINNED).
+            mult_a: 0xFF,
+            mult_b: 0xFF,
+            last_nt_addr: 0,
+            nt_match_count: 0,
+            m2_idle: 3,
+            fetch: 0,
+            counting: false,
+            background: true,
+            shown: 0,
+            split_reached: false,
+            split_pipe: 0,
+            split_line: 0,
+            ext: 0,
+        }
+    }
+
+    /// The reset button stops M2, which the chip notices: these registers get fixed values and the
+    /// others keep theirs. Each register's section says whether "reset detection" is used:
+    /// https://www.nesdev.org/wiki/MMC5
+    pub fn reset(&mut self)
+/*        ensures sem { self.new ≡ specs.mmc5_reset self.old }*/
+    {
+        self.prg_mode = 3;
+        self.prg_ram_protect1 = 1;
+        self.prg_ram_protect2 = 2;
+        self.exram_mode = 3;
+        self.prg_banks[3] = 0xFF;
+        self.chr_hi = 0;
+        self.split_mode = 0;
+        self.split_scroll = 0;
+        self.irq_enabled = false;
+    }
+
+    /// Best-effort `Arrangement` for callers outside `Cart::ppu_read`/`ppu_write`.
+    /// MMC5 nametable mapping is handled directly by `ppu_read_nt`/`ppu_write_nt`.
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.mmc5_arrangement self.now }*/
+    {
+        match self.nt_map {
+            0x00 => Arrangement::SingleLower,
+            0x55 => Arrangement::SingleUpper,
+            0x50 => Arrangement::Horizontal,
+            _ => Arrangement::Vertical,
+        }
+    }
+
+    /// Scanline IRQ output level (`$5204` enable AND pending).
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+    pub fn irq(&self, vram: &[u8]) -> bool
+/*        ensures sem { result ≡ specs.mmc5_irq self.now vram.now }*/
+    {
+        self.irq_enabled && vram_flag(vram, VRAM_IRQ_PENDING)
+    }
+
+    /// True when both `$5102` (`%10`) and `$5103` (`%01`) unlock PRG RAM writes.
+    /// https://www.nesdev.org/wiki/MMC5#PRG_RAM_Protect_1_.28.245102.29
+    pub fn prg_ram_writable(&self) -> bool
+/*        ensures sem { result ≡ specs.mmc5_prg_ram_writable self.now }*/
+    {
+        self.prg_ram_protect1 == 0x02 && self.prg_ram_protect2 == 0x01
+    }
+
+    /// Maps a CPU address in `$8000-$FFFF` to `(is_ram, bank_8k)` according to `$5100`.
+    /// https://www.nesdev.org/wiki/MMC5#PRG_mode_.28.245100.29
+    fn prg_slot_mapping(&self, addr: u16) -> (bool, usize)
+/*        requires in_range { 32768 ≤ addr }*/
+/*        ensures sem { result ≡ specs.mmc5_prg_slot_mapping self.now addr }*/
+    {
+        let slot = ((addr as usize) - 0x8000) >> 13;
+        match self.prg_mode {
+            0 => (false, ((self.prg_banks[3] & 0x7C) as usize) + slot),
+            1 => {
+                if slot < 2 {
+                    let r = self.prg_banks[1];
+                    ((r & 0x80) == 0, ((r & 0x7E) as usize) + slot)
+                } else {
+                    let r = self.prg_banks[3];
+                    (false, ((r & 0x7E) as usize) + (slot - 2))
+                }
+            }
+            2 => {
+                if slot < 2 {
+                    let r = self.prg_banks[1];
+                    ((r & 0x80) == 0, ((r & 0x7E) as usize) + slot)
+                } else if slot == 2 {
+                    let r = self.prg_banks[2];
+                    ((r & 0x80) == 0, (r & 0x7F) as usize)
+                } else {
+                    let r = self.prg_banks[3];
+                    (false, (r & 0x7F) as usize)
+                }
+            }
+            _ => {
+                let r = self.prg_banks[slot];
+                if slot < 3 {
+                    ((r & 0x80) == 0, (r & 0x7F) as usize)
+                } else {
+                    (false, (r & 0x7F) as usize)
+                }
+            }
+        }
+    }
+
+    /// The ten bits that a write to a CHR register stores: the bank in steps of 1 KiB, so where they
+    /// come from depends on the CHR mode of that moment. The two bits marked "?" there read as ones:
+    /// UNPINNED. https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+    fn chr_value(&self, data: u8) -> u16
+/*        ensures small { result < 1024 }*/
+/*        ensures sem { result ≡ specs.mmc5_chr_value self.now «data» }*/
+    {
+        let low = (data & 1) as u16;
+        match self.chr_mode {
+            0 => ((data & 0x7F) as u16) * 8 + 6 + low,
+            1 => (data as u16) * 4 + 2 + low,
+            2 => ((self.chr_hi & 1) as u16) * 512 + (data as u16) * 2 + low,
+            _ => ((self.chr_hi & 3) as u16) * 256 + (data as u16),
+        }
+    }
+
+    fn raw_chr(&self, reg: usize) -> usize
+/*        requires in_bounds { reg < 12 }*/
+/*        ensures inside { result < 1024 }*/
+/*        ensures sem { result ≡ specs.mmc5_raw_chr self.now reg }*/
+    {
+        ((self.chr_hi_latched[reg] & 0x03) as usize) * 256 + (self.chr_lo[reg] as usize)
+    }
+
+    /// Computes the 1 KiB CHR bank index for `addr` using either Set A (`$5120-$5127`,
+    /// `set_b = false`) or Set B (`$5128-$512B`, `set_b = true`). A larger bank has its lowest
+    /// address bits from the PPU instead of the register.
+    /// https://www.nesdev.org/wiki/MMC5#CHR_mode_.28.245101.29
+    pub fn chr_bank_for(&self, set_b: bool, addr: u16) -> usize
+/*        ensures sem { result ≡ specs.mmc5_chr_bank_for self.now set_b addr }*/
+    {
+        let slot = ((addr as usize) >> 10) & 0x07;
+        let half = slot & 3;
+        match self.chr_mode {
+            0 => self.raw_chr(if set_b { 11 } else { 7 }) / 8 * 8 + slot,
+            1 => {
+                let reg = if set_b { 11 } else if slot < 4 { 3 } else { 7 };
+                self.raw_chr(reg) / 4 * 4 + half
+            }
+            2 => {
+                let reg = if set_b { 9 + (half & 2) } else { (slot & 6) + 1 };
+                self.raw_chr(reg) / 2 * 2 + (slot & 1)
+            }
+            _ => self.raw_chr(if set_b { 8 + half } else { slot }),
+        }
+    }
+
+    /// Reads CPU space `$4020-$FFFF`.
+    /// Clearing `$5204` bit 7 on read is performed by `cpu_read_vram` right after.
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.mmc5_cpu_read self.now prg.now prg_ram.now vram.now addr }*/
+    {
+        if addr >= 0x8000 {
+            let (is_ram, bank) = self.prg_slot_mapping(addr);
+            if is_ram {
+                read_ram(prg_ram, bank, addr)
+            } else if prg.is_empty() {
+                None
+            } else {
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_ram(prg_ram, self.prg_ram_bank as usize, addr)
+        } else if addr >= 0x5C00 {
+            // ExRAM CPU reads: open bus in modes 0/1; readable in modes 2/3.
+            // https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+            if self.exram_mode >= 2 {
+                let idx = (addr as usize) - 0x5C00;
+                if idx < EXRAM_LEN && idx < vram.len() {
+                    Some(vram[idx])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if addr == 0x5204 {
+            let pending = if vram_flag(vram, VRAM_IRQ_PENDING) { 0x80 } else { 0 };
+            let frame = if vram_flag(vram, VRAM_IN_FRAME) { 0x40 } else { 0 };
+            Some(pending | frame)
+        } else if addr == 0x5205 {
+            Some(((self.mult_a as u16) * (self.mult_b as u16)) as u8)
+        } else if addr == 0x5206 {
+            Some((((self.mult_a as u16) * (self.mult_b as u16)) >> 8) as u8)
+        } else {
+            None
+        }
+    }
+
+    fn write_register(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc5_write_register self.old addr «data» }*/
+    {
+        if addr == 0x5100 {
+            self.prg_mode = data & 0x03;
+        } else if addr == 0x5101 {
+            self.chr_mode = data & 0x03;
+        } else if addr == 0x5102 {
+            self.prg_ram_protect1 = data & 0x03;
+        } else if addr == 0x5103 {
+            self.prg_ram_protect2 = data & 0x03;
+        } else if addr == 0x5104 {
+            self.exram_mode = data & 0x03;
+        } else if addr == 0x5105 {
+            self.nt_map = data;
+        } else if addr == 0x5106 {
+            self.fill_tile = data;
+        } else if addr == 0x5107 {
+            self.fill_color = data & 0x03;
+        } else if addr == 0x5113 {
+            self.prg_ram_bank = data & 0x0F;
+        } else if addr >= 0x5114 && addr <= 0x5117 {
+            let idx = (addr as usize) - 0x5114;
+            // `$5117` bit 7 is forced to 1 (always ROM).
+            self.prg_banks[idx] = if idx == 3 { data | 0x80 } else { data };
+        } else if addr >= 0x5120 && addr <= 0x512B {
+            let idx = (addr as usize) - 0x5120;
+            let value = self.chr_value(data);
+            self.chr_lo[idx] = (value & 0xFF) as u8;
+            self.chr_hi_latched[idx] = (value >> 8) as u8;
+        } else if addr == 0x5130 {
+            self.chr_hi = data & 0x03;
+        } else {
+            self.write_status(addr, data);
+        }
+    }
+
+    /// The registers from `$5200` on.
+    fn write_status(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.mmc5_write_status self.old addr «data» }*/
+    {
+        if addr == 0x5200 {
+            self.split_mode = data;
+        } else if addr == 0x5201 {
+            self.split_scroll = data;
+        } else if addr == 0x5202 {
+            self.split_bank = data;
+        } else if addr == 0x5203 {
+            self.irq_scanline = data;
+        } else if addr == 0x5204 {
+            self.irq_enabled = (data & 0x80) != 0;
+        } else if addr == 0x5205 {
+            self.mult_a = data;
+        } else if addr == 0x5206 {
+            self.mult_b = data;
+        }
+    }
+
+    /// Writes CPU space `$4020-$FFFF`.
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], vram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.mmc5_cpu_write_board self.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.mmc5_cpu_write_ram self.old prg_ram.old addr «data» }*/
+/*        ensures sem_vram { vram.new ≡ specs.mmc5_cpu_write_vram self.old vram.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            let (is_ram, bank) = self.prg_slot_mapping(addr);
+            if is_ram && self.prg_ram_writable() {
+                write_ram(prg_ram, bank, addr, data);
+            }
+        } else if addr >= 0x6000 {
+            if self.prg_ram_writable() {
+                write_ram(prg_ram, self.prg_ram_bank as usize, addr, data);
+            }
+        } else if addr >= 0x5C00 {
+            // ExRAM CPU writes: modes 0/1 write `data` only while the PPU renders (else `$00`);
+            // mode 2 is always writable; mode 3 is read-only.
+            // https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+            let idx = (addr as usize) - 0x5C00;
+            if idx < vram.len() && idx < EXRAM_LEN {
+                if self.exram_mode < 2 {
+                    let drawn = vram_flag(vram, VRAM_IN_FRAME) && vram_flag(vram, VRAM_RENDERING);
+                    vram[idx] = if drawn { data } else { 0 };
+                } else if self.exram_mode == 2 {
+                    vram[idx] = data;
+                }
+            }
+        } else {
+            self.write_register(addr, data);
+            note_chr_set(vram, addr);
+        }
+    }
+}

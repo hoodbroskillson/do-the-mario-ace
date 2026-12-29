@@ -1,0 +1,17 @@
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/NOTICE.md
+!/requirements.txt
+!/build.py
+!/src/
+!/src/*.py
+!/tests/
+!/tests/*.py
+!/vendor/
+!/vendor/**/
+!/vendor/**/*.rs
+!/vendor/LICENSE.txt
+!/data/
+!/data/*.txt

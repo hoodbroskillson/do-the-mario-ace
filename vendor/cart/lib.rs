@@ -1,0 +1,1562 @@
+//! Cartridges: ROM image formats and the boards (mappers) inside the cartridge.
+//!
+//! No IO here: `parse` takes the bytes of an image. See docs/design.md.
+//#![dialect(Rust)]
+//#![targets("x86_64-linux")]
+//#![total]
+
+pub mod apart;
+pub mod board;
+pub mod heard;
+pub mod ines;
+pub mod late;
+pub mod many;
+mod many_carried;
+mod many_chips;
+mod many_counted;
+mod many_disk;
+mod many_event;
+mod many_fds;
+mod many_jy;
+mod many_mmc3chip;
+mod many_opll;
+mod many_rambo;
+mod many_sound;
+mod many_tilebank;
+mod many_timers;
+mod many_vrcclone;
+pub mod state;
+mod streams;
+mod valid;
+
+pub use board::Arrangement;
+pub use board::exp_onebus::one_space;
+pub use board::mmc3::Mmc3Revision;
+pub use board::sound::{Sound, SoundChip};
+pub use ines::{parse, vs_board};
+
+/// The television system a cartridge, and so the console running it, is built for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Region {
+    Ntsc,
+    Pal,
+    Dendy,
+}
+
+/// How the board wires the console's 2 KiB of nametable RAM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mirroring {
+    Horizontal,
+    Vertical,
+    FourScreen,
+}
+
+/// What an image's header says about its board.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub mapper: u16,
+    pub submapper: u8,
+    pub mirroring: Mirroring,
+    /// Byte 6 bit 0, which `mirroring` hides when bit 3 is set; mappers 30 and 218 use both.
+    pub vertical: bool,
+    pub battery: bool,
+    pub trainer: bool,
+    pub region: Region,
+    /// Bytes of volatile and battery-backed PRG RAM, and volatile and
+    /// battery-backed CHR RAM.
+    pub prg_ram: usize,
+    pub prg_nvram: usize,
+    pub chr_ram: usize,
+    pub chr_nvram: usize,
+    pub nes2: bool,
+}
+
+/// What the header of an image for the Vs. System says about that console.
+/// https://www.nesdev.org/wiki/NES_2.0#Vs._System_Type
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VsBoard {
+    /// Byte 13's low half: which of the RGB PPUs.
+    pub ppu: u8,
+    /// Byte 13's high half: one CPU or two, and the protection.
+    pub hardware: u8,
+    /// Whether the first player has the left stick, which is on $4017.
+    pub left_first: bool,
+}
+
+/// A ROM image. Nothing ever writes to it once it is parsed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Rom {
+    pub header: Header,
+    /// Optional 512-byte trainer loaded at $7000 in PRG RAM.
+    pub trainer: Vec<u8>,
+    pub prg: Vec<u8>,
+    pub chr: Vec<u8>,
+    /// What a NES 2.0 image has behind these: the miscellaneous ROMs, here the program of a
+    /// chip on the cartridge. https://www.nesdev.org/wiki/NES_2.0#Miscellaneous_ROM_Area
+    pub misc: Vec<u8>,
+}
+
+/// Why an image was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RomError {
+    /// Fewer than 16 bytes.
+    HeaderTooShort,
+    /// It doesn't start with "NES\x1A".
+    NotInes,
+    /// It is shorter than its header says.
+    Truncated,
+    /// It has no PRG ROM.
+    NoPrg,
+    /// A NES 2.0 exponent-multiplier size or offset overflowed `usize`.
+    SizeOverflow,
+    /// A NES 2.0 RAM shift count used the reserved value 15.
+    InvalidRamSize,
+}
+
+/// Why a cartridge could not be built from an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CartError {
+    UnsupportedMapper(u16),
+}
+
+/// The logic on the board. One variant per supported board, never a trait object.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Board {
+    /// Mapper 0: no banking. 16 or 32 KiB of PRG ROM, 8 KiB of CHR.
+    Nrom,
+    /// Mapper 1: MMC1 (SxROM).
+    Mmc1(board::mmc1::Mmc1),
+    /// Mapper 2: UxROM.
+    Uxrom(board::uxrom::Uxrom),
+    /// Mapper 3: CNROM.
+    Cnrom(board::cnrom::Cnrom),
+    /// Mapper 4: MMC3 (TxROM).
+    Mmc3(board::mmc3::Mmc3),
+    /// Mapper 5: MMC5 (ExROM).
+    Mmc5(board::mmc5::Mmc5),
+    /// Mapper 7: AxROM.
+    Axrom(board::axrom::Axrom),
+    /// Mapper 34 (submapper 2 or CHR ROM <= 8 KiB): BNROM.
+    Bnrom(board::bnrom::Bnrom),
+    /// Mapper 34 (submapper 1 or CHR ROM > 8 KiB): NINA-001 / NINA-002.
+    Nina001(board::nina001::Nina001),
+    /// Mapper 66: GxROM (GNROM / MHROM).
+    Gxrom(board::gxrom::Gxrom),
+    /// Mapper 11: Color Dreams / Wisdom Tree.
+    ColorDreams(board::colordreams::ColorDreams),
+    /// Mapper 13: CPROM.
+    Cprom(board::cprom::Cprom),
+    /// Mapper 71: Camerica / Codemasters (BF9093 / BF9097).
+    Camerica(board::camerica::Camerica),
+    /// Mappers 21, 22, 23, 25: Konami VRC2 and VRC4.
+    Vrc24(board::vrc24::Vrc24),
+    /// Mapper 69: Sunsoft FME-7 / 5A / 5B (without 5B expansion audio).
+    Fme7(board::fme7::Fme7),
+    /// Mappers 9 (MMC2 / PxROM) and 10 (MMC4 / FxROM).
+    Mmc24(board::mmc24::Mmc24),
+    /// Mapper 28: Action 53 multicart.
+    Action53(board::action53::Action53),
+    /// Mapper 78: Irem 74HC161/32 (Cosmo Carrier / Holy Diver).
+    Irem78(board::irem78::Irem78),
+    /// Mapper 118: TxSROM (TKSROM / TLSROM).
+    Txsrom(board::txsrom::Txsrom),
+    /// Mapper 180: UNROM variant (Crazy Climber).
+    Unrom180(board::unrom180::Unrom180),
+    /// The boards made of one bank latch: see `board::latch::latch_kind`.
+    Latch(board::latch::Latch),
+    /// The boards made of a register file: see `board::paged::paged_kind`.
+    Paged(board::paged::Paged),
+    /// The boards that map the nametables page by page: see `board::ntbank::ntbank_kind`.
+    Ntbank(board::ntbank::Ntbank),
+    /// Bandai's boards with a serial EEPROM or none: see `board::fcg::fcg_kind`.
+    Fcg(board::fcg::Fcg),
+    /// The boards with registers around an MMC3: see `board::mmc3x::mmc3x_kind`.
+    Mmc3x(board::mmc3x::Mmc3x),
+    /// Multicarts and other boards that choose whole games: see `board::multi::multi_kind`.
+    Multi(board::multi::Multi),
+    Event(board::event::Event),
+    /// The disk system's games on cartridges: see `board::disk::disk_kind`.
+    Disk(board::disk::Disk),
+    /// More multicarts with one latch: see `board::menu::menu_kind`.
+    Menu(board::menu::Menu),
+    /// Multicarts with an outer register: see `board::outer::outer_kind`.
+    Outer(board::outer::Outer),
+    /// Multicarts around an MMC3 with registers at $6000: see `board::mmc3multi::mmc3multi_kind`.
+    Mmc3Multi(board::mmc3multi::Mmc3Multi),
+    /// Multicarts around an MMC3 with registers elsewhere: see `board::mmc3port::mmc3port_kind`.
+    Mmc3Port(board::mmc3port::Mmc3Port),
+    /// Clones of the MMC3 with guarded or scrambled registers: see `board::mmc3clone::mmc3clone_kind`.
+    Mmc3Clone(board::mmc3clone::Mmc3Clone),
+    /// Boards with J.Y. Company's ASIC: see `board::jy::jy_kind`.
+    Jy(board::jy::Jy),
+    /// Boards around a VRC2 or VRC4 with banks, RAM or an interrupt of their own: see `board::vrcclone::vrcclone_kind`.
+    VrcClone(board::vrcclone::VrcClone),
+    /// The two chips that are an MMC3 and more, 8025 and AA6023: see `board::mmc3ext::mmc3ext_kind`.
+    Mmc3Ext(board::mmc3ext::Mmc3Ext),
+    /// Boards with an interrupt counter of their own: see `board::counted::counted_kind`.
+    Counted(board::counted::Counted),
+    /// Boards that switch their CHR RAM by the nametable address: see `board::autochr::autochr_kind`.
+    AutoChr(board::autochr::AutoChr),
+    /// Multicarts around an MMC1: see `board::mmc1multi::mmc1multi_kind`.
+    Mmc1Multi(board::mmc1multi::Mmc1Multi),
+    /// Boards of one game or one multicart, with simple logic of their own: see `board::lone::lone_kind`.
+    Lone(board::lone::Lone),
+    /// Boards with several of the common chips in one: see `board::multichip::multichip_kind`.
+    MultiChip(board::multichip::MultiChip),
+    /// Boards around an MMC3 with nametables, CHR RAM or tiles in PRG ROM: see `board::mmc3vram::mmc3vram_kind`.
+    Mmc3Vram(board::mmc3vram::Mmc3Vram),
+    /// Boards around an MMC3 with a flash chip, an ADPCM queue or a write latch beside it: see `board::mmc3chip::mmc3chip_kind`.
+    Mmc3Chip(board::mmc3chip::Mmc3Chip),
+    /// Konami's Q-Ta adapter: see `board::vrc5`.
+    Vrc5(board::vrc5::Vrc5),
+    /// Boards that choose tiles by what the PPU read just before: see `board::tilebank`.
+    Tilebank(board::tilebank::Tilebank),
+    /// NROM with a PIC16C54 on the address lines: see `board::pic`.
+    Pic(board::pic::Pic),
+    /// Cartridges that a program fills with a game, copiers' and COOLGIRL: see `board::ramcart`.
+    RamCart(board::ramcart::RamCart),
+    /// The Famicom Disk System: see `board::fds`.
+    Fds(board::fds::Fds),
+    /// EXPERIMENTAL boards, known only from other emulators' source: see `board::exp`.
+    Exp(board::exp::Exp),
+}
+
+/// A cartridge in the slot: the image, the board's registers and its RAM.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Cart {
+    pub rom: Rom,
+    pub board: Board,
+    pub prg_ram: Vec<u8>,
+    pub chr_ram: Vec<u8>,
+    /// Cartridge-side 4 KiB nametable RAM, allocated only for four-screen boards.
+    pub vram: Vec<u8>,
+}
+
+fn build_board(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_board rom.now }*/
+{
+    match rom.header.mapper {
+        0 => Ok(Board::Nrom),
+        // The wiki gives 161 to a game of mapper 1: https://www.nesdev.org/wiki/INES_Mapper_161
+        1 | 155 | 161 => build_mmc1(rom),
+        2 => Ok(Board::Uxrom(board::uxrom::Uxrom::new(rom.header.submapper))),
+        3 => Ok(Board::Cnrom(board::cnrom::Cnrom::new(rom.header.submapper))),
+        4 => build_mmc3(rom),
+        5 => Ok(Board::Mmc5(board::mmc5::Mmc5::new())),
+        7 => Ok(Board::Axrom(board::axrom::Axrom::new(rom.header.submapper))),
+        9 => Ok(Board::Mmc24(board::mmc24::Mmc24::new(false))),
+        10 => Ok(Board::Mmc24(board::mmc24::Mmc24::new(true))),
+        11 => Ok(Board::ColorDreams(board::colordreams::ColorDreams::new(rom.header.submapper))),
+        13 => Ok(Board::Cprom(board::cprom::Cprom::new())),
+        21 | 22 | 23 | 25 | 27 => Ok(Board::Vrc24(board::vrc24::Vrc24::new(
+            rom.header.mapper,
+            rom.header.nes2,
+            rom.header.submapper,
+        ))),
+        28 => Ok(Board::Action53(board::action53::Action53::new())),
+        34 => {
+            // https://www.nesdev.org/wiki/INES_Mapper_034
+            // https://www.nesdev.org/wiki/NES_2.0_submappers#034:_BNROM_/_NINA-001
+            let is_nina = if rom.header.nes2 && rom.header.submapper == 1 {
+                true
+            } else if rom.header.nes2 && rom.header.submapper == 2 {
+                false
+            } else {
+                rom.chr.len() > 8192
+            };
+            if is_nina {
+                Ok(Board::Nina001(board::nina001::Nina001::new()))
+            } else {
+                Ok(Board::Bnrom(board::bnrom::Bnrom::new()))
+            }
+        }
+        66 => Ok(Board::Gxrom(board::gxrom::Gxrom::new())),
+        69 => Ok(Board::Fme7(board::fme7::Fme7::new())),
+        71 => Ok(Board::Camerica(board::camerica::Camerica::new(rom.header.nes2, rom.header.submapper))),
+        78 => Ok(Board::Irem78(board::irem78::Irem78::new(rom.header.submapper))),
+        118 => Ok(Board::Txsrom(board::txsrom::Txsrom::new())),
+        180 => Ok(Board::Unrom180(board::unrom180::Unrom180::new())),
+        105 => Ok(Board::Event(board::event::Event::new())),
+        other => match board::latch::latch_kind(other, rom.header.nes2, rom.header.submapper) {
+            Some(kind) => Ok(Board::Latch(board::latch::Latch::new(kind))),
+            None => build_paged(rom),
+        },
+    }
+}
+
+/// Mapper 4, of which the submapper names the chip:
+/// https://www.nesdev.org/wiki/NES_2.0_submappers
+fn build_mmc3(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3 rom.now }*/
+{
+    let submapper = if rom.header.nes2 { rom.header.submapper } else { 0 };
+    let revision = match submapper {
+        1 => Mmc3Revision::Mmc6,
+        3 => Mmc3Revision::McAcc,
+        4 => Mmc3Revision::Alt,
+        _ => Mmc3Revision::SharpB,
+    };
+    if submapper == 5 {
+        let kind = board::mmc3clone::Mmc3CloneKind::T9552;
+        Ok(Board::Mmc3Clone(board::mmc3clone::Mmc3Clone::new(kind, submapper, false)))
+    } else {
+        Ok(Board::Mmc3(board::mmc3::Mmc3::with_revision(revision)))
+    }
+}
+
+fn build_paged(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_paged rom.now }*/
+{
+    let h = &rom.header;
+    match board::paged::paged_kind(h.mapper, h.nes2, h.submapper, h.battery) {
+        Some(kind) => Ok(Board::Paged(board::paged::Paged::new(kind))),
+        None => build_ntbank(rom),
+    }
+}
+
+fn build_ntbank(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_ntbank rom.now }*/
+{
+    let h = &rom.header;
+    match board::ntbank::ntbank_kind(h.mapper, h.nes2, h.submapper, rom.prg.len()) {
+        Some(kind) => Ok(Board::Ntbank(board::ntbank::Ntbank::new(kind, board::ntbank_flash::flash_pads(h)))),
+        None => build_fcg(rom),
+    }
+}
+
+fn build_fcg(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_fcg rom.now }*/
+{
+    let h = &rom.header;
+    match board::fcg::fcg_kind(h.mapper, h.nes2, h.submapper, h.battery) {
+        Some(kind) => Ok(Board::Fcg(board::fcg::Fcg::new(kind))),
+        None => build_mmc3x(rom),
+    }
+}
+
+fn build_mmc3x(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3x rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3x::mmc3x_kind(h.mapper, h.nes2, h.submapper, rom.chr.len()) {
+        Some(kind) => Ok(Board::Mmc3x(board::mmc3x::Mmc3x::new(kind))),
+        None => build_multi(rom),
+    }
+}
+
+fn build_multi(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_multi rom.now }*/
+{
+    let h = &rom.header;
+    match board::multi::multi_kind(h.mapper, h.nes2, h.submapper, h.battery, rom.prg.len()) {
+        Some(kind) => Ok(Board::Multi(board::multi::Multi::new(kind))),
+        None => build_disk(rom),
+    }
+}
+
+fn build_disk(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_disk rom.now }*/
+{
+    let h = &rom.header;
+    let vertical = match h.mirroring {
+        Mirroring::Vertical => true,
+        _ => false,
+    };
+    match board::disk::disk_kind(h.mapper, h.nes2, h.submapper, rom.chr.len(), vertical) {
+        Some(kind) => Ok(Board::Disk(board::disk::Disk::new(kind))),
+        None => build_menu(rom),
+    }
+}
+
+fn build_menu(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_menu rom.now }*/
+{
+    let h = &rom.header;
+    match board::menu::menu_kind(h.mapper, h.nes2, h.submapper) {
+        Some(kind) => Ok(Board::Menu(board::menu::Menu::new(kind))),
+        None => build_outer(rom),
+    }
+}
+
+fn build_outer(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_outer rom.now }*/
+{
+    let h = &rom.header;
+    match board::outer::outer_kind(h.mapper, h.nes2, h.submapper, rom.chr.len()) {
+        Some(kind) => Ok(Board::Outer(board::outer::Outer::new(kind))),
+        None => build_mmc3multi(rom),
+    }
+}
+
+fn build_mmc3multi(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3multi rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3multi::mmc3multi_kind(h.mapper) {
+        Some(kind) => Ok(Board::Mmc3Multi(board::mmc3multi::Mmc3Multi::new(kind, h.nes2, h.submapper))),
+        None => build_mmc3port(rom),
+    }
+}
+
+fn build_mmc3port(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3port rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3port::mmc3port_kind(h.mapper) {
+        Some(kind) => Ok(Board::Mmc3Port(board::mmc3port::Mmc3Port::new(kind, h.nes2, h.submapper))),
+        None => build_mmc3clone(rom),
+    }
+}
+
+fn build_mmc3clone(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3clone rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3clone::mmc3clone_kind(h.mapper, h.submapper) {
+        Some(kind) => {
+            let large = rom.prg.len() > 262144;
+            Ok(Board::Mmc3Clone(board::mmc3clone::Mmc3Clone::new(kind, h.submapper, large)))
+        }
+        None => build_jy(rom),
+    }
+}
+
+fn build_jy(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_jy rom.now }*/
+{
+    let h = &rom.header;
+    match board::jy::jy_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::Jy(board::jy::Jy::new(kind))),
+        None => build_vrcclone(rom),
+    }
+}
+
+fn build_vrcclone(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_vrcclone rom.now }*/
+{
+    let h = &rom.header;
+    let saving = board::microwire::has_microwire(h.mapper, h.prg_nvram);
+    match board::vrcclone::vrcclone_kind(h.mapper) {
+        Some(kind) => Ok(Board::VrcClone(board::vrcclone::VrcClone::new(kind, saving))),
+        None => build_mmc3ext(rom),
+    }
+}
+
+fn build_mmc3ext(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3ext rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    match board::mmc3ext::mmc3ext_kind(h.mapper) {
+        Some(kind) => {
+            let which = board::mmc3ext::mmc3ext_board(h.mapper, h.submapper);
+            Ok(Board::Mmc3Ext(board::mmc3ext::Mmc3Ext::new(kind, which, horizontal)))
+        }
+        None => build_counted(rom),
+    }
+}
+
+fn build_counted(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_counted rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    match board::counted::counted_kind(h.mapper) {
+        Some(kind) => Ok(Board::Counted(board::counted::Counted::new(kind, h.submapper, horizontal))),
+        None => build_autochr(rom),
+    }
+}
+
+fn build_autochr(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_autochr rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    let saving = board::microwire::has_microwire(h.mapper, h.prg_nvram);
+    match board::autochr::autochr_kind(h.mapper, h.submapper, rom.prg.len()) {
+        Some(kind) => Ok(Board::AutoChr(board::autochr::AutoChr::new(kind, horizontal, saving))),
+        None => build_mmc1multi(rom),
+    }
+}
+
+fn build_mmc1multi(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc1multi rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    match board::mmc1multi::mmc1multi_kind(h.mapper, h.nes2, h.submapper) {
+        Some(kind) => Ok(Board::Mmc1Multi(board::mmc1multi::Mmc1Multi::new(kind, horizontal))),
+        None => build_lone(rom),
+    }
+}
+
+fn build_lone(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_lone rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    match board::lone::lone_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::Lone(board::lone::Lone::new(kind, horizontal))),
+        None => build_multichip(rom),
+    }
+}
+
+fn build_multichip(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_multichip rom.now }*/
+{
+    let h = &rom.header;
+    match board::multichip::multichip_kind(h.mapper) {
+        Some(kind) => Ok(Board::MultiChip(board::multichip::MultiChip::new(kind, h.submapper))),
+        None => build_mmc3vram(rom),
+    }
+}
+
+fn build_mmc3vram(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3vram rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3vram::mmc3vram_kind(h.mapper) {
+        Some(kind) => Ok(Board::Mmc3Vram(board::mmc3vram::Mmc3Vram::new(kind))),
+        None => build_mmc3chip(rom),
+    }
+}
+
+fn build_mmc3chip(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc3chip rom.now }*/
+{
+    let h = &rom.header;
+    match board::mmc3chip::mmc3chip_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::Mmc3Chip(board::mmc3chip::Mmc3Chip::new(kind))),
+        None => build_vrc5(rom),
+    }
+}
+
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+fn build_vrc5(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_vrc5 rom.now }*/
+{
+    match rom.header.mapper {
+        547 => Ok(Board::Vrc5(board::vrc5::Vrc5::new())),
+        _ => build_tilebank(rom),
+    }
+}
+
+/// The numbers of the boards that choose tiles by what the PPU read, or the refusal of a number
+/// that no board knows. Their pages are listed in `board/tilebank.rt`.
+fn build_tilebank(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_tilebank rom.now }*/
+{
+    let h = &rom.header;
+    match board::tilebank::tilebank_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::Tilebank(board::tilebank::Tilebank::new(kind))),
+        None => build_pic(rom),
+    }
+}
+
+/// 3D Block's board, and the Famicom Disk System.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_355, https://www.nesdev.org/wiki/INES_Mapper_020
+fn build_pic(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_pic rom.now }*/
+{
+    match rom.header.mapper {
+        355 => Ok(Board::Pic(board::pic::Pic::new())),
+        20 => Ok(Board::Fds(board::fds::Fds::new(&rom.misc))),
+        _ => build_ramcart(rom),
+    }
+}
+
+/// The numbers of the copiers' RAM cartridges.
+/// Their pages are listed in `board/copier.rt` and `board/coolgirl.rt`.
+fn build_ramcart(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_ramcart rom.now }*/
+{
+    let h = &rom.header;
+    match board::ramcart::ramcart_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::RamCart(board::ramcart::RamCart::new(kind, rom))),
+        None => build_exp(rom),
+    }
+}
+
+/// The numbers of the experimental boards, or the refusal of a number that no board knows.
+/// `board/exp.rt` says what they are and where they come from.
+fn build_exp(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_exp rom.now }*/
+{
+    let h = &rom.header;
+    match board::exp::exp_board(h.mapper, h.submapper) {
+        Some(b) => {
+            let mut b = b;
+            b.fit(rom.misc.len());
+            Ok(Board::Exp(b))
+        }
+        None => Err(CartError::UnsupportedMapper(h.mapper)),
+    }
+}
+
+/// Mapper 1, of which two submappers wire the chip differently, and 155.
+fn build_mmc1(rom: &Rom) -> Result<Board, CartError>
+/*    ensures sem { result ≡ specs.cart_new_mmc1 rom.now }*/
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    match board::mmc1multi::mmc1multi_kind(h.mapper, h.nes2, h.submapper) {
+        Some(kind) => Ok(Board::Mmc1Multi(board::mmc1multi::Mmc1Multi::new(kind, horizontal))),
+        None => Ok(Board::Mmc1(board::mmc1::Mmc1::new())),
+    }
+}
+
+fn sat_add_usize(a: usize, b: usize) -> usize
+/*    ensures sem { result ≡ min (a + b) (2 ^ 64 - 1) }*/
+{
+    a.saturating_add(b)
+}
+
+fn chr_ram_beside_rom(mapper: u16) -> usize
+/*    ensures sem { result ≡ specs.cart_chr_ram_beside_rom mapper }*/
+{
+    // https://www.nesdev.org/wiki/INES_Mapper_077
+    // https://www.nesdev.org/wiki/INES_Mapper_165, https://www.nesdev.org/wiki/INES_Mapper_195
+    // https://www.nesdev.org/wiki/NES_2.0_Mapper_351
+    if mapper == 77 || mapper == 195 || mapper == 351 {
+        8192
+    } else if mapper == 165 {
+        4096
+    } else if mapper == 252 || mapper == 253 {
+        // https://www.nesdev.org/wiki/INES_Mapper_252, https://www.nesdev.org/wiki/INES_Mapper_253
+        2048
+    } else {
+        board::mmc3x::mmc3x_chr_ram(mapper)
+    }
+}
+
+/// PRG RAM that a board always has and an iNES 1.0 header cannot declare: two RAMs of 8 KiB for
+/// 103, and 4 KiB beside the usual 8 KiB for 198 and 199, of which 223 is another number.
+/// https://www.nesdev.org/wiki/INES_Mapper_103, https://www.nesdev.org/wiki/INES_Mapper_198,
+/// https://www.nesdev.org/wiki/INES_Mapper_199
+fn least_prg_ram(mapper: u16) -> usize
+/*    ensures sem { result ≡ specs.cart_least_prg_ram mapper }*/
+{
+    match mapper {
+        103 => 16384,
+        198 | 199 | 223 => 12288,
+        // The boards with a serial EEPROM, which such a header takes for saved RAM. 164 has address
+        // lines for 8 KiB: https://www.nesdev.org/wiki/INES_Mapper_164
+        164 | 529 | 558 => 8192,
+        // The Study Box has two chips of 32 KiB: https://www.nesdev.org/wiki/Fukutake_Study_Box
+        186 => 65536,
+        // The MMC5's boards have none, 8, 16 or 32 KiB, and such a header does not say which. With
+        // 64 KiB each bank has a page of its own: https://www.nesdev.org/wiki/MMC5#PRG-RAM_configurations
+        5 => 65536,
+        _ => 0,
+    }
+}
+
+fn initial_prg_ram_len(rom: &Rom) -> usize
+/*    ensures sem { result ≡ specs.cart_new_prg_ram_len rom.now }*/
+{
+    let total = if board::microwire::has_microwire(rom.header.mapper, rom.header.prg_nvram) {
+        // What is saved is in a serial EEPROM.
+        rom.header.prg_ram
+    } else {
+        sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram)
+    };
+    let least = least_prg_ram(rom.header.mapper);
+    if board::copier::is_copier(rom.header.mapper, rom.header.submapper) && total < board::copier::RAM_BYTES {
+        // Two RAMs, which the disk drive filled: `board/copier.rt`.
+        board::copier::RAM_BYTES
+    } else if !rom.header.nes2 && total < least {
+        least
+    } else if !rom.trainer.is_empty() && total < 0x1200 {
+        // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
+        // If a header declares a trainer with less than 0x1200 bytes of PRG RAM,
+        // back it with 8 KiB so the trainer is always loaded without panicking.
+        8192
+    } else {
+        total
+    }
+}
+
+fn initial_chr_ram_len(rom: &Rom) -> usize
+/*    ensures sem { result ≡ specs.cart_new_chr_ram_len rom.now }*/
+{
+    let total = sat_add_usize(rom.header.chr_ram, rom.header.chr_nvram);
+    // CPROM hardware always has 16 KiB of CHR RAM and mapper 96's 32 KiB, which iNES 1.0
+    // cannot declare. https://www.nesdev.org/wiki/CPROM,
+    // https://www.nesdev.org/wiki/INES_Mapper_096
+    if board::copier::is_copier(rom.header.mapper, rom.header.submapper) {
+        board::copier::CHR_BYTES
+    } else if rom.header.mapper == 13 && !rom.header.nes2 && total < 16384 {
+        16384
+    } else if (rom.header.mapper == 96 || rom.header.mapper == 30) && !rom.header.nes2 && total < 32768 {
+        32768
+    } else if rom.header.mapper == 595 && total < 16384 {
+        // One RAM for pattern tables and nametables, as on GTROM.
+        // https://www.nesdev.org/wiki/NES_2.0_Mapper_595
+        16384
+    } else if rom.header.mapper == 168 && !rom.header.nes2 && total < 65536 {
+        // Two chips of 32 KiB, one of them with a battery.
+        // https://www.nesdev.org/wiki/INES_Mapper_168
+        65536
+    } else if rom.header.mapper == 111 && total < 32768 {
+        // GTROM has one RAM for pattern tables and nametables, whatever the header calls CHR.
+        32768
+    } else {
+        // Nor can it declare CHR RAM beside CHR ROM.
+        let beside = chr_ram_beside_rom(rom.header.mapper);
+        if beside > 0 && !rom.header.nes2 && total == 0 { beside } else { total }
+    }
+}
+
+/// Bytes of RAM that some boards keep apart from PRG and CHR RAM.
+fn initial_vram_len(rom: &Rom) -> usize
+/*    ensures sem { result ≡ specs.cart_new_vram_len rom.now }*/
+{
+    if rom.header.mapper == 5 {
+        // MMC5 internal 1 KiB ExRAM (`0..1024`), 4 bus-latch flags (`1024..1028`), and its sound
+        // (`board/mmc5_sound.rt`).
+        // https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+        board::mmc5_sound::MMC5_VRAM
+    } else if rom.header.mapper == 19 {
+        // Namco 163's internal RAM and what moves in it (`board/ntbank_n163.rt`).
+        board::ntbank_n163::N163_VRAM
+    } else if rom.header.mapper == 24 || rom.header.mapper == 26 {
+        // The VRC6's sound (`board/ntbank_vrc6.rt`).
+        board::ntbank_vrc6::VRC6_VRAM
+    } else if rom.header.mapper == 69 {
+        // The Sunsoft 5B's sound (`board/fme7_sound.rt`).
+        board::fme7_sound::SSG_VRAM
+    } else if rom.header.mapper == 85 {
+        // The VRC7's sound.
+        board::vrc7_sound::VRC7_VRAM
+    } else if rom.header.mapper == 16
+        || rom.header.mapper == 157
+        || rom.header.mapper == 159
+        || rom.header.mapper == 636
+    {
+        // Serial EEPROMs and their state (`board/fcg.rt`).
+        board::fcg::FCG_VRAM
+    } else if board::microwire::has_microwire(rom.header.mapper, rom.header.prg_nvram) {
+        board::microwire::MICROWIRE_VRAM
+    } else if board::ntbank_flash::has_flash(rom.header.mapper, rom.header.submapper, rom.header.battery) {
+        board::ntbank_flash::FLASH_VRAM
+    } else if board::mmc3vram::has_tables(rom.header.mapper) {
+        board::mmc3vram::TABLES
+    } else if board::mmc3chip_flash::is_flash(rom.header.mapper) {
+        board::ntbank_flash::FLASH_VRAM
+    } else if rom.header.mapper == 292 {
+        board::mmc3chip_latch::LATCHES
+    } else if rom.header.mapper == 547 {
+        board::vrc5::QTRAM
+    } else if board::tilebank::has_vram(rom.header.mapper) {
+        board::tilebank::ATTRIBUTES
+    } else if board::copier::is_copier(rom.header.mapper, rom.header.submapper) {
+        // PRG memory, as for a flash chip.
+        board::ntbank_flash::FLASH_VRAM
+    } else if rom.header.mapper == 20 {
+        // The sound's memory, and what was written to the disks.
+        sat_add_usize(board::fds_drive::WRITTEN, rom.misc.len())
+    } else {
+        match rom.header.mirroring {
+            Mirroring::FourScreen => 4096,
+            _ => 0,
+        }
+    }
+}
+
+fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
+/*    ensures sem { result ≡ specs.cart_ppu_read_chr cart.now.board cart.now.rom.chr cart.now.chr_ram cart.now.vram addr }*/
+{
+    match &cart.board {
+        Board::Mmc1(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Cnrom(b) => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, b.bank as usize, addr),
+        Board::Mmc3(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc5(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, &cart.vram, addr),
+        Board::Nina001(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Gxrom(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::ColorDreams(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Cprom(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Vrc24(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Fme7(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc24(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Action53(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Irem78(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Txsrom(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Latch(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Paged(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Exp(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Fcg(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3x(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3Port(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3Clone(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3Ext(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Counted(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::AutoChr(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc1Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Lone(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::MultiChip(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3Chip(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, &cart.vram, addr),
+        Board::Mmc3Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Disk(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Menu(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Outer(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        _ => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, 0, addr),
+    }
+}
+
+fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], vram: &[u8], addr: u16, data: u8)
+/*    ensures sem { chr_ram.new ≡ specs.cart_ppu_write_chr board.now chr.now chr_ram.old vram.now addr «data» }*/
+{
+    match board {
+        Board::Mmc1(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Cnrom(b) => board::write_chr(chr, chr_ram, 8192, b.bank as usize, addr, data),
+        Board::Mmc3(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc5(b) => b.ppu_write_chr(chr, chr_ram, vram, addr, data),
+        Board::Nina001(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Gxrom(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::ColorDreams(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Cprom(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Vrc24(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Fme7(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc24(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Action53(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Irem78(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Txsrom(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Latch(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Paged(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Exp(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Ntbank(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Fcg(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3x(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Port(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Clone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Ext(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Counted(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::AutoChr(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc1Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Lone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::MultiChip(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Vram(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Vrc5(b) => b.ppu_write_chr(chr_ram, addr, data),
+        Board::Tilebank(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Chip(b) => b.ppu_write_chr(chr, chr_ram, vram, addr, data),
+        Board::Jy(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::RamCart(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::VrcClone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Disk(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Menu(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Outer(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        _ => board::write_chr(chr, chr_ram, 8192, 0, addr, data),
+    }
+}
+
+/// The boards that can show the console's own RAM below $2000 as well.
+fn ppu_write_low_ciram(board: &Board, ciram: &mut [u8; 2048], addr: u16, data: u8)
+/*    ensures sem { ciram.new ≡ specs.cart_ppu_write_low_ciram board.now addr «data» ciram.old }*/
+{
+    match board {
+        Board::Ntbank(b) => b.ppu_write_ciram(ciram, addr, data),
+        Board::Jy(b) => b.ppu_write_ciram(ciram, addr, data),
+        Board::VrcClone(b) => b.ppu_write_ciram(ciram, addr, data),
+        Board::RamCart(b) => b.ppu_write_ciram(ciram, addr, data),
+        _ => {}
+    }
+}
+
+impl Cart {
+    pub fn new(rom: Rom) -> Result<Cart, CartError>
+/*        ensures sem { result ≡ specs.cart_new rom }*/
+/*        ensures keeps_rom {
+            elim result [
+                Ok c ↦ c.rom ≡ rom
+                | Err _ ↦ ⊤
+            ]
+        }*/
+    {
+        let board = match build_board(&rom) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        let prg_ram_total = initial_prg_ram_len(&rom);
+        let mut prg_ram = vec![0u8; prg_ram_total];
+        let mut i: usize = 0;
+        while i < rom.trainer.len() {
+            if 0x1000 + i < prg_ram.len() {
+                prg_ram[0x1000 + i] = rom.trainer[i];
+            }
+            i += 1;
+        }
+        let chr_ram_len = initial_chr_ram_len(&rom);
+        let chr_ram = vec![0u8; chr_ram_len];
+        let vram_len = initial_vram_len(&rom);
+        let vram = vec![0u8; vram_len];
+        Ok(Cart { rom, board, prg_ram, chr_ram, vram })
+    }
+
+    /// Sets the MMC3-family board revision for mapper 4 cartridges when the
+    /// ROM header does not declare a NES 2.0 submapper.
+    pub fn set_mmc3_revision(&mut self, revision: Mmc3Revision) {
+        if let Board::Mmc3(b) = &mut self.board {
+            b.revision = revision;
+            match revision {
+                Mmc3Revision::Mmc6 => {
+                    b.prg_ram_enable = false;
+                    b.mmc6_ram_protect = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The CPU reads `addr` ($4020-$FFFF). `None` means that the board drives
+    /// nothing there, so the console sees open bus.
+    pub fn cpu_read(&mut self, addr: u16) -> Option<u8>
+/*        ensures sem_val { result ≡ specs.cart_cpu_read self.old addr }*/
+/*        ensures sem_state { self.new ≡ self.old }*/
+    {
+        match &self.board {
+            Board::Nrom => board::nrom::cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Pic(_) => board::nrom::cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc1(b) => {
+                let large_chr = self.rom.chr.len() > 8192 || self.chr_ram.len() > 8192;
+                // SNROM: CHR RAM (no CHR ROM, <= 8 KiB), <= 256 KiB PRG ROM, <= 8 KiB PRG RAM.
+                // https://www.nesdev.org/wiki/MMC1#SNROM
+                // https://www.nesdev.org/wiki/SxROM
+                let snrom = self.rom.chr.is_empty()
+                    && self.chr_ram.len() <= 8192
+                    && self.rom.prg.len() <= 262144
+                    && self.prg_ram.len() <= 8192;
+                let mmc1a = self.rom.header.mapper == 155;
+                b.cpu_read_for(&self.rom.prg, &self.prg_ram, large_chr, snrom, mmc1a, addr)
+            }
+            Board::Uxrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Cnrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc5(b) => match board::mmc5_sound::mmc5_sound_read(&self.vram, addr) {
+                Some(byte) => Some(byte),
+                None => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            },
+            Board::Axrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Bnrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Nina001(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Gxrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::ColorDreams(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Cprom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Camerica(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Vrc24(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Fme7(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc24(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Action53(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Irem78(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Txsrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Unrom180(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Latch(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Paged(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Exp(b) => b.cpu_read(&self.rom.prg, &self.rom.misc, &self.prg_ram, addr),
+            Board::Ntbank(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            Board::Fcg(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            Board::AutoChr(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            Board::Mmc3x(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3Port(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3Clone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3Ext(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Counted(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc1Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Lone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::MultiChip(b) => b.cpu_read(&self.rom.prg, &self.rom.chr, &self.prg_ram, addr),
+            Board::Mmc3Vram(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Vrc5(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Tilebank(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3Chip(b) => b.cpu_read(&self.rom.prg, &self.vram, addr),
+            Board::Jy(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::RamCart(b) => b.cpu_read(&self.rom, &self.prg_ram, &self.vram, addr),
+            Board::Fds(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.rom.misc, &self.vram, addr),
+            Board::VrcClone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            Board::Mmc3Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Event(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Disk(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Menu(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Outer(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+        }
+    }
+
+    /// Side-effecting post-read hook for boards that acknowledge reads on the
+    /// CPU bus (MMC5 `$5204` clears IRQ pending; `$FFFA`/`$FFFB` clears in-frame
+    /// and IRQ pending; Namco 163 `$4800` moves its address on; 234 and GTROM latch `bus`, the
+    /// byte that was read or what was left on the bus; 383 keeps an address line, 560
+    /// that it was a read, 355's chip sees the address, a RAM cartridge's start goes on, and the disk
+    /// system acknowledges its interrupts and misses a refresh).
+    /// Leaves `rom` and every other board unchanged.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+    /// https://www.nesdev.org/wiki/Namco_163_audio
+    /// https://www.nesdev.org/wiki/INES_Mapper_234
+    /// https://www.nesdev.org/wiki/GTROM
+    /// https://www.nesdev.org/wiki/NES_2.0_Mapper_383
+    /// https://www.nesdev.org/wiki/NES_2.0_Mapper_406
+    /// https://www.nesdev.org/wiki/NES_2.0_Mapper_560
+    pub fn cpu_read_ack(&mut self, addr: u16, bus: u8)
+/*        ensures sem { self.new ≡ specs.cart_cpu_read_ack self.old addr bus }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &mut self.board {
+            Board::Mmc5(_) => {
+                board::mmc5::cpu_read_vram(&mut self.vram, addr);
+                board::mmc5_sound::mmc5_sound_after_read(&mut self.vram, addr, bus);
+            }
+            Board::Ntbank(b) => {
+                board::ntbank_write::ntbank_cpu_read_vram(b, &mut self.vram, addr);
+                b.cpu_read_ack(addr, bus);
+            }
+            Board::Multi(b) => b.cpu_read_ack(addr, bus),
+            Board::Disk(b) => b.cpu_read_ack(addr),
+            Board::Mmc3Port(b) => b.cpu_read_ack(addr),
+            Board::Tilebank(b) => b.cpu_read_ack(addr),
+            Board::Paged(b) => b.cpu_read_ack(addr),
+            Board::Pic(b) => b.see(addr),
+            Board::Lone(b) => b.cpu_read_ack(addr),
+            Board::Exp(b) => b.cpu_read_ack(addr),
+            Board::RamCart(b) => b.cpu_read_ack(addr),
+            Board::Fds(b) => b.cpu_read_ack(addr),
+            Board::Mmc3Chip(b) => b.after_read(&mut self.vram, addr),
+            _ => {}
+        }
+    }
+
+    /// The CPU writes `data` to an address below $4020 (not masked), which selects no cartridge. All
+    /// the same the cartridge has the CPU's address, data and R/W lines: the MMC5 follows $2000,
+    /// $2001 and $4014, and mapper 292 keeps the byte. `board` and `rom` don't change.
+    /// https://www.nesdev.org/wiki/MMC5#NES_internal_state_monitoring
+    /// https://www.nesdev.org/wiki/NES_2.0_Mapper_292
+    pub fn snoop(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ record self.old { vram = specs.cart_snoop_vram self.old addr «data» } }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &self.board {
+            Board::Mmc5(_) => board::mmc5::snoop_vram(&mut self.vram, addr, data),
+            Board::Mmc3Chip(b) => b.snoop(&mut self.vram, data),
+            _ => {}
+        }
+    }
+
+    /// The CPU writes `data` to `addr` ($4020-$FFFF).
+    pub fn cpu_write(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.cart_cpu_write self.old addr «data» }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &mut self.board {
+            Board::Nrom => board::nrom::cpu_write(&mut self.prg_ram, addr, data),
+            Board::Pic(b) => {
+                board::nrom::cpu_write(&mut self.prg_ram, addr, data);
+                b.see(addr);
+            }
+            Board::Mmc1(b) => {
+                let large_chr = self.rom.chr.len() > 8192 || self.chr_ram.len() > 8192;
+                let snrom = self.rom.chr.is_empty()
+                    && self.chr_ram.len() <= 8192
+                    && self.rom.prg.len() <= 262144
+                    && self.prg_ram.len() <= 8192;
+                let mmc1a = self.rom.header.mapper == 155;
+                b.cpu_write_for(&mut self.prg_ram, large_chr, snrom, mmc1a, addr, data);
+            }
+            Board::Uxrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Cnrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Mmc3(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc5(b) => {
+                b.cpu_write(&mut self.prg_ram, &mut self.vram, addr, data);
+                board::mmc5_sound::mmc5_sound_write(&mut self.vram, addr, data);
+            }
+            Board::Axrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Bnrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Nina001(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Gxrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::ColorDreams(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Cprom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Camerica(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Vrc24(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Fme7(b) => {
+                b.cpu_write(&mut self.prg_ram, addr, data);
+                board::fme7_sound::ssg_write(&mut self.vram, addr, data);
+            }
+            Board::Mmc24(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Action53(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Irem78(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Txsrom(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3x(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3Port(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3Clone(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3Ext(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Counted(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::MultiChip(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3Vram(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Vrc5(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Tilebank(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_vram(&mut self.vram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+            Board::Mmc3Chip(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, &mut self.vram, addr, data),
+            Board::Mmc1Multi(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+            Board::Lone(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Jy(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::RamCart(b) => {
+                b.cpu_write_ram(&self.rom, &mut self.prg_ram, addr, data);
+                b.cpu_write_vram(&self.rom, &mut self.vram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+            Board::Fds(b) => b.cpu_write(&mut self.prg_ram, &mut self.vram, addr, data),
+            Board::VrcClone(b) => {
+                b.cpu_write_vram(&mut self.vram, addr, data);
+                b.cpu_write(&mut self.prg_ram, addr, data);
+            }
+            Board::Mmc3Multi(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Multi(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Event(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Disk(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Menu(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Outer(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Exp(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Unrom180(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Latch(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Paged(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+            Board::Ntbank(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_vram(&self.rom.prg, &mut self.vram, addr, data);
+                b.cpu_write_reg(&self.rom.prg, addr, data);
+            }
+            Board::Fcg(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+                b.cpu_write_vram(&mut self.vram, addr);
+            }
+            Board::AutoChr(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+                b.cpu_write_vram(&mut self.vram, addr);
+            }
+        }
+    }
+
+    /// Where a nametable address falls in the console's 2 KiB. Most boards make a named
+    /// arrangement; some wire CIRAM A10 to something else.
+    fn nametable_index(&self, addr: u16) -> usize
+/*        ensures inside { result < 2048 }*/
+/*        ensures sem { result ≡ specs.cart_ciram_index self.now addr }*/
+    {
+        match &self.board {
+            Board::Txsrom(b) => b.ciram_index(addr),
+            Board::Paged(b) => b.ciram_index(self.rom.header.mirroring, addr),
+            Board::Exp(b) => b.ciram_index(self.rom.header.mirroring, addr),
+            Board::Disk(b) => b.ciram_index(self.rom.header.mirroring, addr),
+            Board::Mmc3Port(b) => b.ciram_index(addr),
+            Board::Lone(b) => b.ciram_index(addr),
+            _ => board::ciram_index(self.arrangement(), addr),
+        }
+    }
+
+    /// What the PPU reads at `addr` ($0000-$3FFF) from every board but those of `ntbank`,
+    /// `jy`, `vrcclone`, `mmc3vram`, `vrc5`, `tilebank` and `ramcart`, which can have other memory there or that RAM among the tiles.
+    fn plain_read(&self, addr: u16, ciram: &[u8; 2048]) -> u8
+/*        ensures sem { result ≡ specs.cart_plain_read self.now addr ciram.now }*/
+    {
+        if addr < 0x2000 {
+            ppu_read_chr(self, addr)
+        } else if let Board::Mmc5(b) = &self.board {
+            b.ppu_read_nt(addr, ciram, &self.vram)
+        } else if (match self.rom.header.mirroring {
+            Mirroring::FourScreen => true,
+            _ => false,
+        }) && self.vram.len() >= 4096 {
+            self.vram[(addr as usize) & 0x0FFF]
+        } else {
+            ciram[self.nametable_index(addr)]
+        }
+    }
+
+    /// The PPU reads `addr` ($0000-$3EFF). `ciram` is the console's nametable RAM,
+    /// which the board decides how to map.
+    pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8
+/*        ensures sem_val { result ≡ specs.cart_ppu_read_val self.old addr ciram.now }*/
+/*        ensures sem_state { self.new ≡ specs.cart_ppu_read_state self.old (bit_and addr 16383) }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        let addr = addr & 0x3FFF;
+        self.ppu_addr(addr);
+        let val = match &self.board {
+            Board::Ntbank(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            Board::Jy(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            Board::VrcClone(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            Board::Mmc3Vram(b) => b.ppu_read(&self.rom.prg, &self.rom.chr, &self.chr_ram, &self.vram, ciram, addr),
+            Board::Vrc5(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            Board::Tilebank(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, &self.vram, ciram, addr),
+            Board::RamCart(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            _ => self.plain_read(addr, ciram),
+        };
+        match &mut self.board {
+            Board::Mmc24(b) => b.ppu_read_latch(addr),
+            Board::Paged(b) => b.ppu_read_step(addr),
+            Board::Mmc3Clone(b) => b.ppu_read_step(addr),
+            Board::Jy(b) => b.ppu_read_step(addr),
+            Board::RamCart(b) => b.ppu_read_step(addr),
+            Board::Mmc5(b) => b.ppu_read_step(addr, &mut self.vram),
+            Board::Vrc5(b) => b.ppu_read_step(addr, &self.vram),
+            Board::Tilebank(b) => b.ppu_read_step(addr, &self.vram),
+            Board::Exp(b) => b.ppu_read_step(addr),
+            _ => {}
+        }
+        val
+    }
+
+    /// What a board makes of the address of a write to its pattern tables.
+    fn ppu_write_step(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.cart_ppu_write_step self.old addr }*/
+    {
+        match &mut self.board {
+            Board::Mmc3Clone(b) => b.ppu_write_step(addr),
+            Board::VrcClone(b) => b.ppu_write_step(addr),
+            _ => {}
+        }
+    }
+
+    /// A write below $2000, as far as the cartridge's own state goes.
+    fn ppu_write_pattern(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.cart_ppu_write_pattern self.old addr «data» }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        ppu_write_chr(&self.board, &self.rom.chr, &mut self.chr_ram, &self.vram, addr, data);
+        self.ppu_write_step(addr);
+    }
+
+    /// The PPU writes `data` to `addr` ($0000-$3EFF).
+    pub fn ppu_write(&mut self, addr: u16, data: u8, ciram: &mut [u8; 2048])
+/*        ensures sem_cart { self.new ≡ specs.cart_ppu_write_cart self.old addr «data» }*/
+/*        ensures sem_ciram { ciram.new ≡ specs.cart_ppu_write_ciram self.old addr «data» ciram.old }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        let addr = addr & 0x3FFF;
+        self.ppu_addr(addr);
+        if addr < 0x2000 {
+            ppu_write_low_ciram(&self.board, ciram, addr, data);
+            self.ppu_write_pattern(addr, data);
+        } else if let Board::Ntbank(b) = &self.board {
+            b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
+            b.ppu_write_ciram(ciram, addr, data);
+        } else if let Board::Jy(b) = &self.board {
+            b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
+            b.ppu_write_ciram(ciram, addr, data);
+        } else if let Board::VrcClone(b) = &self.board {
+            b.ppu_write_ciram(ciram, addr, data);
+        } else if let Board::Mmc5(b) = &self.board {
+            b.ppu_write_nt(addr, data, ciram, &mut self.vram);
+        } else if let Board::Mmc3Vram(b) = &self.board {
+            b.ppu_write_nt(addr, data, ciram, &mut self.vram);
+        } else if let Board::Vrc5(b) = &self.board {
+            b.ppu_write_nt(addr, data, ciram, &mut self.vram);
+        } else if let Board::Tilebank(b) = &self.board {
+            b.ppu_write_nt(addr, data, ciram, &mut self.vram);
+        } else if let Board::RamCart(b) = &self.board {
+            b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
+            b.ppu_write_ciram(ciram, addr, data);
+        } else if (match self.rom.header.mirroring {
+            Mirroring::FourScreen => true,
+            _ => false,
+        }) && self.vram.len() >= 4096 {
+            self.vram[(addr as usize) & 0x0FFF] = data;
+        } else {
+            ciram[self.nametable_index(addr)] = data;
+        }
+    }
+
+    /// The PPU's address bus now holds `addr`, with no read or write. Boards that
+    /// watch address lines, such as MMC1 (SNROM A12), MMC3 (A12 IRQ), and TxSROM,
+    /// need every change.
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.cart_ppu_addr self.old addr }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &mut self.board {
+            Board::Mmc1(b) => b.ppu_addr(addr),
+            Board::Mmc3(b) => b.ppu_addr(addr),
+            Board::Txsrom(b) => b.ppu_addr(addr),
+            Board::Mmc3x(b) => b.ppu_addr(addr),
+            Board::Mmc3Port(b) => b.ppu_addr(addr),
+            Board::Mmc3Clone(b) => b.ppu_addr(addr),
+            Board::Mmc3Ext(b) => b.ppu_addr(addr),
+            Board::Counted(b) => b.ppu_addr(addr),
+            Board::AutoChr(b) => b.ppu_addr(addr),
+            Board::Mmc1Multi(b) => b.ppu_addr(addr),
+            Board::Lone(b) => b.ppu_addr(addr),
+            Board::MultiChip(b) => b.ppu_addr(addr),
+            Board::Mmc3Vram(b) => b.ppu_addr(addr),
+            Board::Mmc3Chip(b) => b.ppu_addr(addr),
+            Board::Tilebank(b) => b.ppu_addr(addr),
+            Board::Jy(b) => b.ppu_addr(addr),
+            Board::RamCart(b) => b.ppu_addr(addr),
+            Board::VrcClone(b) => b.ppu_addr(addr),
+            Board::Mmc3Multi(b) => b.ppu_addr(addr),
+            Board::Event(b) => b.ppu_addr(addr),
+            Board::Paged(b) => b.ppu_addr(addr),
+            Board::Exp(b) => b.ppu_addr(addr),
+            Board::Latch(b) => b.ppu_addr(addr),
+            _ => {}
+        }
+    }
+
+    /// Called once per CPU cycle, for boards that count M2.
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.cart_cpu_clock self.old }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &mut self.board {
+            Board::Mmc1(b) => b.cpu_clock(),
+            Board::Mmc3(b) => b.cpu_clock(),
+            Board::Mmc5(b) => {
+                b.cpu_clock(&mut self.vram);
+                board::mmc5_sound::mmc5_sound_clock(&mut self.vram);
+            }
+            Board::Vrc24(b) => b.cpu_clock(),
+            Board::Fme7(b) => {
+                board::fme7_sound::ssg_clock(&mut self.vram);
+                b.cpu_clock();
+            }
+            Board::Txsrom(b) => b.cpu_clock(),
+            Board::Paged(b) => b.cpu_clock(),
+            Board::Exp(b) => b.cpu_clock(),
+            Board::Ntbank(b) => {
+                b.cpu_clock_vram(&mut self.vram);
+                b.cpu_clock();
+            }
+            Board::Fcg(b) => b.cpu_clock(),
+            Board::Mmc3x(b) => b.cpu_clock(),
+            Board::Mmc3Port(b) => b.cpu_clock(),
+            Board::Mmc3Clone(b) => b.cpu_clock(),
+            Board::Mmc3Ext(b) => b.cpu_clock(),
+            Board::Counted(b) => b.cpu_clock(),
+            Board::Mmc1Multi(b) => b.cpu_clock(),
+            Board::MultiChip(b) => b.cpu_clock(),
+            Board::Mmc3Vram(b) => b.cpu_clock(),
+            Board::Vrc5(b) => b.cpu_clock(),
+            Board::Tilebank(b) => b.cpu_clock(),
+            Board::Pic(b) => b.cpu_clock(&self.rom.misc),
+            Board::Mmc3Chip(b) => b.cpu_clock(),
+            Board::Jy(b) => b.cpu_clock(),
+            Board::RamCart(b) => b.cpu_clock(),
+            Board::Fds(b) => {
+                b.cpu_clock_vram(&self.rom.misc, &mut self.vram);
+                b.cpu_clock(&self.rom.misc, &self.vram);
+            }
+            Board::VrcClone(b) => b.cpu_clock(),
+            Board::Mmc3Multi(b) => b.cpu_clock(),
+            Board::Event(b) => b.cpu_clock(),
+            Board::Disk(b) => b.cpu_clock(),
+            _ => {}
+        }
+    }
+
+    /// The console was reset. Most boards cannot tell; these can, by the lockout chip's reset
+    /// line where the console has one (`lockout`), or because M2 stops.
+    /// https://www.nesdev.org/wiki/INES_Mapper_037, https://www.nesdev.org/wiki/INES_Mapper_045,
+    /// https://www.nesdev.org/wiki/INES_Mapper_052, https://www.nesdev.org/wiki/NES-EVENT; the
+    /// multicarts' pages are listed in `board/multi.rt`.
+    pub fn reset(&mut self, lockout: bool)
+/*        ensures sem { self.new ≡ specs.cart_reset self.old lockout }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        match &mut self.board {
+            Board::Mmc3x(b) => b.reset(lockout),
+            Board::Mmc5(b) => {
+                b.reset();
+                board::mmc5_sound::mmc5_sound_reset(&mut self.vram);
+            }
+            Board::Mmc3Port(b) => b.reset(),
+            Board::Mmc3Clone(b) => b.reset(),
+            Board::Mmc3Ext(b) => b.reset(),
+            Board::AutoChr(b) => b.reset(),
+            Board::Mmc1Multi(b) => b.reset(),
+            Board::Lone(b) => b.reset(),
+            Board::MultiChip(b) => b.reset(),
+            Board::Mmc3Vram(b) => b.reset(),
+            Board::Jy(b) => b.reset(),
+            Board::Tilebank(b) => b.reset(),
+            Board::RamCart(b) => b.reset(),
+            Board::Mmc3Multi(b) => b.reset(),
+            Board::Event(b) => b.reset(lockout),
+            Board::Multi(b) => b.reset(),
+            Board::Menu(b) => b.reset(),
+            Board::Outer(b) => b.reset(),
+            Board::Exp(b) => b.reset(),
+            _ => {}
+        }
+    }
+
+    /// Puts the chip beside the mapper's that some boards for the Vs. System have: `hardware` is
+    /// `VsBoard::hardware`. https://www.nesdev.org/wiki/NES_2.0#Vs._Hardware_type_(Header_byte_13_D7..D4)
+    pub fn fit_chip(&mut self, hardware: u8)
+/*        ensures sem { self.new ≡ specs.cart_fit_chip self.old hardware }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        if let Board::Paged(b) = &mut self.board {
+            b.fit(hardware);
+        }
+    }
+
+    /// Another side goes into the disk drive, 1 being the first, or none with 0.
+    /// https://www.nesdev.org/wiki/Family_Computer_Disk_System
+    pub fn insert_disk(&mut self, side: u8)
+/*        ensures sem { self.new ≡ specs.cart_insert_disk self.old side }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        if let Board::Fds(b) = &mut self.board {
+            b.insert(side);
+        }
+    }
+
+    /// The CPU writes $4016, which sets its pins OUT0 to OUT2.
+    /// https://www.nesdev.org/wiki/CPU_pinout, https://www.nesdev.org/wiki/INES_Mapper_099
+    pub fn out_write(&mut self, data: u8)
+/*        ensures sem { self.new ≡ specs.cart_out_write self.old «data» }*/
+/*        ensures keeps_rom { self.new.rom ≡ self.old.rom }*/
+    {
+        if let Board::Lone(b) = &mut self.board {
+            b.out_write(data);
+        }
+    }
+
+    /// Whether the image is for a console on one chip that has bank registers where a NES has its PPU's.
+    pub fn one_bus(&self) -> bool
+/*        ensures sem { result ≡ specs.cart_one_bus self.now }*/
+    {
+        match &self.board {
+            Board::Exp(b) => b.one_bus(),
+            _ => false,
+        }
+    }
+
+    /// Whether the board is pulling the IRQ line low.
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.cart_irq self.now }*/
+    {
+        match &self.board {
+            Board::Mmc3(b) => b.irq(),
+            Board::Mmc5(b) => b.irq(&self.vram) || board::mmc5_sound::mmc5_sound_irq(&self.vram),
+            Board::Vrc24(b) => b.irq(),
+            Board::Fme7(b) => b.irq(),
+            Board::Txsrom(b) => b.irq(),
+            Board::Paged(b) => b.irq(),
+            Board::Exp(b) => b.irq(),
+            Board::Ntbank(b) => b.irq(),
+            Board::Fcg(b) => b.irq(),
+            Board::Mmc3x(b) => b.irq(),
+            Board::Mmc3Port(b) => b.irq(),
+            Board::Mmc3Clone(b) => b.irq(),
+            Board::Mmc3Ext(b) => b.irq(),
+            Board::Counted(b) => b.irq(),
+            Board::MultiChip(b) => b.irq(),
+            Board::Mmc3Vram(b) => b.irq(),
+            Board::Vrc5(b) => b.irq(),
+            Board::Tilebank(b) => b.irq(),
+            Board::Pic(b) => b.irq(),
+            Board::Mmc3Chip(b) => b.irq(),
+            Board::Jy(b) => b.irq(),
+            Board::RamCart(b) => b.irq(),
+            Board::Fds(b) => b.irq(),
+            Board::VrcClone(b) => b.irq(),
+            Board::Mmc3Multi(b) => b.irq(),
+            Board::Event(b) => b.irq(),
+            Board::Disk(b) => b.irq(),
+            _ => false,
+        }
+    }
+
+    /// What the cartridge's sound chip puts out, for the host to mix with the console's own sound.
+    pub fn sound(&self) -> Sound
+/*        ensures sem { result ≡ specs.cart_sound self.now }*/
+    {
+        match &self.board {
+            Board::Ntbank(b) => b.sound(&self.vram),
+            Board::Fme7(_) => board::fme7_sound::ssg_sound(&self.vram),
+            Board::Mmc5(_) => board::mmc5_sound::mmc5_sound(&self.vram),
+            Board::Fds(b) => b.sound.sound(),
+            _ => Sound::silent(),
+        }
+    }
+
+    /// The board's current nametable arrangement.
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.cart_arrangement self.now }*/
+    {
+        if match self.rom.header.mirroring {
+            Mirroring::FourScreen => true,
+            _ => false,
+        } {
+            return Arrangement::FourScreen;
+        }
+        match &self.board {
+            Board::Mmc1(b) => b.arrangement(),
+            Board::Mmc3(b) => {
+                // NES 2.0 mapper 4 submapper 2 (TEROM/TFROM) has hard-wired
+                // mirroring and ignores writes to $A000.
+                // https://www.nesdev.org/wiki/NES_2.0_submappers
+                if self.rom.header.nes2 && self.rom.header.submapper == 2 {
+                    match self.rom.header.mirroring {
+                        Mirroring::Horizontal => Arrangement::Horizontal,
+                        Mirroring::Vertical => Arrangement::Vertical,
+                        Mirroring::FourScreen => Arrangement::FourScreen,
+                    }
+                } else {
+                    b.arrangement()
+                }
+            }
+            Board::Mmc5(b) => b.arrangement(),
+            Board::Axrom(b) => b.arrangement(),
+            Board::Camerica(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Vrc24(b) => b.arrangement(),
+            Board::Fme7(b) => b.arrangement(),
+            Board::Mmc24(b) => b.arrangement(),
+            Board::Action53(b) => b.arrangement(),
+            Board::Irem78(b) => b.arrangement(),
+            Board::Txsrom(b) => b.arrangement(),
+            Board::Latch(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Paged(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Exp(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Ntbank(b) => b.arrangement(),
+            Board::Fcg(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Mmc3x(b) => b.arrangement(),
+            Board::Mmc3Port(b) => b.arrangement(),
+            Board::Mmc3Clone(b) => b.arrangement(),
+            Board::Mmc3Ext(b) => b.arrangement(),
+            Board::Counted(b) => b.arrangement(),
+            Board::AutoChr(b) => b.arrangement(),
+            Board::Mmc1Multi(b) => b.arrangement(),
+            Board::Lone(b) => b.arrangement(),
+            Board::MultiChip(b) => b.arrangement(),
+            Board::Mmc3Vram(b) => b.arrangement(),
+            Board::Vrc5(b) => b.arrangement(),
+            Board::Tilebank(b) => b.arrangement(),
+            Board::Mmc3Chip(b) => b.arrangement(),
+            Board::Jy(b) => b.arrangement(),
+            Board::RamCart(b) => b.arrangement(),
+            Board::Fds(b) => b.arrangement(),
+            Board::VrcClone(b) => b.arrangement(),
+            Board::Mmc3Multi(b) => b.arrangement(),
+            Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Event(b) => b.arrangement(),
+            Board::Disk(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Menu(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Outer(b) => b.arrangement(self.rom.header.mirroring),
+            _ => match self.rom.header.mirroring {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            },
+        }
+    }
+}

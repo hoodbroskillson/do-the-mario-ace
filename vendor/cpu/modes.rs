@@ -1,0 +1,4217 @@
+//! Per-cycle bus sequencing for each 6502 addressing mode.
+//!
+//! `step == 0` is always the opcode fetch (`Phase::Fetch`). Functions here
+//! cover `step >= 1`, corresponding to cycle `step + 1` in 6502_cpu.txt.
+//!
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+//#![dialect(Rust)]
+
+use crate::decode;
+use crate::interrupts::{finish_instruction, poll, poll_or};
+use crate::ops::{
+    branch_taken, exec_imp, exec_read, exec_rmw, norm_p, prepare_indexed_store, set_nz, store_val,
+    FLAG_B, FLAG_U,
+};
+use crate::{Cpu, Pins};
+
+fn read(addr: u16) -> Pins
+/*    ensures { (result.addr ≡ addr) × (result.data ≡ 0) × (result.write ≡ false) }*/
+{
+    Pins { addr, data: 0, write: false }
+}
+
+fn write(addr: u16, data: u8) -> Pins
+/*    ensures { (result.addr ≡ addr) × (result.data ≡ «data») × (result.write ≡ true) }*/
+{
+    Pins { addr, data, write: true }
+}
+
+fn eff(cpu: &Cpu) -> u16
+/*    ensures { result ≡ specs.instructions.u16_of cpu.now.addr_lo cpu.now.addr_hi }*/
+{
+    ((cpu.addr_hi as u16) << 8) | (cpu.addr_lo as u16)
+}
+
+fn sp(cpu: &Cpu) -> u16
+/*    ensures { result ≡ specs.instructions.stack_addr cpu.now.s }*/
+{
+    0x0100u16 | (cpu.s as u16)
+}
+
+/// Pure bus pins for `Phase::Exec`.
+pub fn exec_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.exec_pins core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.mode {
+        decode::MODE_IMP | decode::MODE_IMM => read(cpu.pc),
+        decode::MODE_ZP_R | decode::MODE_ZP_W | decode::MODE_ZP_RMW => zp_pins(cpu),
+        decode::MODE_ZPX_R | decode::MODE_ZPX_W | decode::MODE_ZPX_RMW | decode::MODE_ZPY_R | decode::MODE_ZPY_W => zpi_pins(cpu),
+        decode::MODE_ABS_R | decode::MODE_ABS_W | decode::MODE_ABS_RMW => abs_pins(cpu),
+        decode::MODE_ABX_R | decode::MODE_ABX_W | decode::MODE_ABX_RMW | decode::MODE_ABY_R | decode::MODE_ABY_W | decode::MODE_ABY_RMW => abi_pins(cpu),
+        decode::MODE_IZX_R | decode::MODE_IZX_W | decode::MODE_IZX_RMW => izx_pins(cpu),
+        decode::MODE_IZY_R | decode::MODE_IZY_W | decode::MODE_IZY_RMW => izy_pins(cpu),
+        _ => special_pins(cpu),
+    }
+}
+
+/// Advances one cycle of `Phase::Exec` (caller samples lines afterward).
+pub fn exec_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (specs.cycle_step.is_official_exec cpu.old.seq.mode cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.rdy_dropped ≡ false
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ false)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures poll_i {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        ((cpu.old.seq.mode ≡ 0 × cpu.old.seq.op ≡ 53)
+          ⊎ (cpu.old.seq.mode ≡ 0 × cpu.old.seq.op ≡ 57)
+          ⊎ (cpu.old.seq.mode ≡ 32 × cpu.old.seq.op ≡ 61 × cpu.old.seq.step ≡ 3)
+          ⊎ (cpu.old.seq.mode ≡ 30 × cpu.old.seq.step ≡ 5)) →
+        specs.interrupts.poll_decision_eq lat cpu.old.p ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures rel_no_poll {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        (cpu.old.seq.mode ≡ 25 × cpu.old.seq.step ≡ 2
+          × specs.instructions.branch_page_crossed cpu.old.pc cpu.old.data ≡ false) →
+        specs.interrupts.rel_no_poll_eq lat ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡
+            cond (eqb cpu.old.seq.mode 14 || eqb cpu.old.seq.mode 17)
+                (cond (eqb cpu.old.seq.step 3) false cpu.old.rdy_dropped)
+                (cond (eqb cpu.old.seq.mode 23)
+                    (cond (eqb cpu.old.seq.step 4) false cpu.old.rdy_dropped)
+                    cpu.old.rdy_dropped))
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+/*    ensures batch3 {
+        cpu.old.phase ≡ types.Phase.Exec →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        (specs.unofficial.exec_clock_extra_ok c0 c1 «data»
+            cpu.old.ane_const cpu.old.lxa_const
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq)
+        × (specs.unofficial.is_extra_exec cpu.old.seq.mode cpu.old.seq.op ≡ true → cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+{
+    match cpu.seq.mode {
+        decode::MODE_IMP => {
+            poll(cpu);
+            exec_imp(cpu, cpu.seq.op);
+            finish_instruction(cpu);
+        }
+        decode::MODE_IMM => {
+            poll(cpu);
+            cpu.pc = cpu.pc.wrapping_add(1);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+        decode::MODE_ZP_R => zp_r(cpu, data),
+        decode::MODE_ZP_W => zp_w(cpu, data),
+        decode::MODE_ZP_RMW => zp_rmw(cpu, data),
+        decode::MODE_ZPX_R | decode::MODE_ZPY_R => zpi_r(cpu, data),
+        decode::MODE_ZPX_W | decode::MODE_ZPY_W => zpi_w(cpu, data),
+        decode::MODE_ZPX_RMW => zpi_rmw(cpu, data),
+        decode::MODE_ABS_R => abs_r(cpu, data),
+        decode::MODE_ABS_W => abs_w(cpu, data),
+        decode::MODE_ABS_RMW => abs_rmw(cpu, data),
+        decode::MODE_ABX_R | decode::MODE_ABY_R => abi_r(cpu, data),
+        decode::MODE_ABX_W | decode::MODE_ABY_W => abi_w(cpu, data),
+        decode::MODE_ABX_RMW | decode::MODE_ABY_RMW => abi_rmw(cpu, data),
+        decode::MODE_IZX_R => izx_r(cpu, data),
+        decode::MODE_IZX_W => izx_w(cpu, data),
+        decode::MODE_IZX_RMW => izx_rmw(cpu, data),
+        decode::MODE_IZY_R => izy_r(cpu, data),
+        decode::MODE_IZY_W => izy_w(cpu, data),
+        decode::MODE_IZY_RMW => izy_rmw(cpu, data),
+        _ => special_clock(cpu, data),
+    }
+}
+
+fn zp_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.zp_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 => read(cpu.pc),
+        2 => {
+            if cpu.seq.mode == decode::MODE_ZP_W {
+                write(cpu.addr_lo as u16, store_val(cpu, cpu.seq.op))
+            } else {
+                read(cpu.addr_lo as u16)
+            }
+        }
+        _ => write(cpu.addr_lo as u16, cpu.data),
+    }
+}
+
+fn zp_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 2 × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zp_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 2 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 2 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn zp_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 3
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zp_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 3 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 3 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn zp_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 4 × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zp_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 4 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 4 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.data = data;
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 4;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn zpi_index(cpu: &Cpu) -> u8
+/*    ensures { result ≡ cond (eqb cpu.now.seq.mode 8 || eqb cpu.now.seq.mode 9) cpu.now.y cpu.now.x }*/
+{
+    if cpu.seq.mode == decode::MODE_ZPY_R || cpu.seq.mode == decode::MODE_ZPY_W {
+        cpu.y
+    } else {
+        cpu.x
+    }
+}
+
+fn zpi_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.zpi_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 => read(cpu.pc),
+        2 => read(cpu.addr_lo as u16),
+        3 => {
+            if cpu.seq.mode == decode::MODE_ZPX_W || cpu.seq.mode == decode::MODE_ZPY_W {
+                write(cpu.addr_lo as u16, store_val(cpu, cpu.seq.op))
+            } else {
+                read(cpu.addr_lo as u16)
+            }
+        }
+        _ => write(cpu.addr_lo as u16, cpu.data),
+    }
+}
+
+fn zpi_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        ((cpu.old.seq.mode ≡ 5 ⊎ cpu.old.seq.mode ≡ 8) × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zpi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 5 ⊎ cpu.old.seq.mode ≡ 8) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 5 ⊎ cpu.old.seq.mode ≡ 8) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = cpu.addr_lo.wrapping_add(zpi_index(cpu));
+            cpu.seq.step = 3;
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn zpi_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        ((cpu.old.seq.mode ≡ 6 ⊎ cpu.old.seq.mode ≡ 9)
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zpi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 6 ⊎ cpu.old.seq.mode ≡ 9) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 6 ⊎ cpu.old.seq.mode ≡ 9) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = cpu.addr_lo.wrapping_add(zpi_index(cpu));
+            cpu.seq.step = 3;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn zpi_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 7 × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_zpi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 7 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 7 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = cpu.addr_lo.wrapping_add(cpu.x);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.data = data;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abs_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.abs_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 | 2 => read(cpu.pc),
+        3 => {
+            if cpu.seq.mode == decode::MODE_ABS_W {
+                write(eff(cpu), store_val(cpu, cpu.seq.op))
+            } else {
+                read(eff(cpu))
+            }
+        }
+        _ => write(eff(cpu), cpu.data),
+    }
+}
+
+fn abs_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 10 × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abs_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 10 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 10 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_hi = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abs_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 11
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abs_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 11 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 11 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_hi = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abs_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 12 × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abs_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 12 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 12 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_hi = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.data = data;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abi_index(cpu: &Cpu) -> u8
+/*    ensures {
+        result ≡ cond (eqb cpu.now.seq.mode 16 || eqb cpu.now.seq.mode 17 || eqb cpu.now.seq.mode 18)
+            cpu.now.y cpu.now.x
+    }*/
+{
+    if cpu.seq.mode == decode::MODE_ABY_R
+        || cpu.seq.mode == decode::MODE_ABY_W
+        || cpu.seq.mode == decode::MODE_ABY_RMW
+    {
+        cpu.y
+    } else {
+        cpu.x
+    }
+}
+
+fn abi_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.abi_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 | 2 => read(cpu.pc),
+        3 => read(eff(cpu)),
+        4 => {
+            if cpu.seq.mode == decode::MODE_ABX_W || cpu.seq.mode == decode::MODE_ABY_W {
+                write(eff(cpu), cpu.data)
+            } else {
+                read(eff(cpu))
+            }
+        }
+        _ => write(eff(cpu), cpu.data),
+    }
+}
+
+fn abi_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        ((cpu.old.seq.mode ≡ 13 ⊎ cpu.old.seq.mode ≡ 16)
+            × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 13 ⊎ cpu.old.seq.mode ≡ 16) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 13 ⊎ cpu.old.seq.mode ≡ 16) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+/*    ensures batch3 {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 13 ⊎ cpu.old.seq.mode ≡ 16) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        (specs.unofficial.exec_clock_extra_ok c0 c1 «data»
+            cpu.old.ane_const cpu.old.lxa_const
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq)
+        × (specs.unofficial.is_extra_exec cpu.old.seq.mode cpu.old.seq.op ≡ true → cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            let sum = (cpu.addr_lo as u16) + (abi_index(cpu) as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            if cpu.crossed {
+                cpu.addr_hi = cpu.addr_hi.wrapping_add(1);
+                cpu.seq.step = 4;
+            } else {
+                poll(cpu);
+                exec_read(cpu, cpu.seq.op, data);
+                finish_instruction(cpu);
+            }
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abi_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        ((cpu.old.seq.mode ≡ 14 ⊎ cpu.old.seq.mode ≡ 17)
+            × specs.cycle_step.is_official_store cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.rdy_dropped ≡ false
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ false)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 14 ⊎ cpu.old.seq.mode ≡ 17) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cond (eqb cpu.old.seq.step 3) false cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 14 ⊎ cpu.old.seq.mode ≡ 17) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        (specs.unofficial.exec_clock_extra_ok c0 c1 «data»
+            cpu.old.ane_const cpu.old.lxa_const
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq)
+        × (specs.unofficial.is_extra_exec cpu.old.seq.mode cpu.old.seq.op ≡ true → cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            let sum = (cpu.addr_lo as u16) + (abi_index(cpu) as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            prepare_indexed_store(cpu, cpu.seq.op, cpu.addr_hi, cpu.crossed);
+            cpu.seq.step = 4;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn abi_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        ((cpu.old.seq.mode ≡ 15 ⊎ cpu.old.seq.mode ≡ 18)
+            × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_abi_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 15 ⊎ cpu.old.seq.mode ≡ 18) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (cpu.old.seq.mode ≡ 15 ⊎ cpu.old.seq.mode ≡ 18) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            let sum = (cpu.addr_lo as u16) + (abi_index(cpu) as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            if cpu.crossed {
+                cpu.addr_hi = cpu.addr_hi.wrapping_add(1);
+            }
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.data = data;
+            cpu.seq.step = 5;
+        }
+        5 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 6;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izx_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.izx_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 => read(cpu.pc),
+        2 => read(cpu.ptr as u16),
+        3 => read(cpu.ptr as u16),
+        4 => read(cpu.ptr.wrapping_add(1) as u16),
+        5 => {
+            if cpu.seq.mode == decode::MODE_IZX_W {
+                write(eff(cpu), store_val(cpu, cpu.seq.op))
+            } else {
+                read(eff(cpu))
+            }
+        }
+        _ => write(eff(cpu), cpu.data),
+    }
+}
+
+fn izx_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 19
+            × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izx_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 19 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 19 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.ptr = cpu.ptr.wrapping_add(cpu.x);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.addr_hi = data;
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izx_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 20
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izx_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 20 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 20 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.ptr = cpu.ptr.wrapping_add(cpu.x);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.addr_hi = data;
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izx_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 21
+            × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izx_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 21 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 21 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.ptr = cpu.ptr.wrapping_add(cpu.x);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.addr_hi = data;
+            cpu.seq.step = 5;
+        }
+        5 => {
+            cpu.data = data;
+            cpu.seq.step = 6;
+        }
+        6 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 7;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izy_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.izy_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.step {
+        1 => read(cpu.pc),
+        2 => read(cpu.ptr as u16),
+        3 => read(cpu.ptr.wrapping_add(1) as u16),
+        4 => read(eff(cpu)),
+        5 => {
+            if cpu.seq.mode == decode::MODE_IZY_W {
+                write(eff(cpu), cpu.data)
+            } else {
+                read(eff(cpu))
+            }
+        }
+        _ => write(eff(cpu), cpu.data),
+    }
+}
+
+fn izy_r(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 22
+            × specs.cycle_step.is_official_read cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izy_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 22 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 22 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 3;
+        }
+        3 => {
+            let sum = (cpu.addr_lo as u16) + (cpu.y as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            if cpu.crossed {
+                cpu.addr_hi = cpu.addr_hi.wrapping_add(1);
+                cpu.seq.step = 5;
+            } else {
+                poll(cpu);
+                exec_read(cpu, cpu.seq.op, data);
+                finish_instruction(cpu);
+            }
+        }
+        _ => {
+            poll(cpu);
+            exec_read(cpu, cpu.seq.op, data);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izy_w(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 23
+            × specs.cycle_step.is_official_store cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.rdy_dropped ≡ false
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izy_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ false)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 23 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cond (eqb cpu.old.seq.step 4) false cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 23 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        (specs.unofficial.exec_clock_extra_ok c0 c1 «data»
+            cpu.old.ane_const cpu.old.lxa_const
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq)
+        × (specs.unofficial.is_extra_exec cpu.old.seq.mode cpu.old.seq.op ≡ true → cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 3;
+        }
+        3 => {
+            let sum = (cpu.addr_lo as u16) + (cpu.y as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            prepare_indexed_store(cpu, cpu.seq.op, cpu.addr_hi, cpu.crossed);
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn izy_rmw(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 24
+            × specs.cycle_step.is_official_rmw cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_izy_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 24 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures unoff {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 24 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        specs.unofficial.exec_clock_unoff_ok c0 c1 «data»
+            cpu.old.reset_prev cpu.old.rdy_dropped cpu.old.nmi_pending
+            cpu.old.irq_line cpu.old.run_nmi cpu.old.run_irq
+            cpu.new.reset_prev cpu.new.rdy_dropped cpu.new.nmi_pending
+            cpu.new.irq_line cpu.new.run_nmi cpu.new.run_irq
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.ptr = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_lo = data;
+            cpu.seq.step = 3;
+        }
+        3 => {
+            let sum = (cpu.addr_lo as u16) + (cpu.y as u16);
+            cpu.addr_lo = (sum & 0xFF) as u8;
+            cpu.addr_hi = data;
+            cpu.crossed = sum > 0xFF;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            if cpu.crossed {
+                cpu.addr_hi = cpu.addr_hi.wrapping_add(1);
+            }
+            cpu.seq.step = 5;
+        }
+        5 => {
+            cpu.data = data;
+            cpu.seq.step = 6;
+        }
+        6 => {
+            cpu.data = exec_rmw(cpu, cpu.seq.op, cpu.data);
+            cpu.seq.step = 7;
+        }
+        _ => {
+            poll(cpu);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn special_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhExec cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.special_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    match cpu.seq.mode {
+        decode::MODE_REL | decode::MODE_JMP_ABS => read(cpu.pc),
+        decode::MODE_JMP_IND => {
+            if cpu.seq.step <= 2 {
+                read(cpu.pc)
+            } else {
+                read(eff(cpu))
+            }
+        }
+        decode::MODE_JSR => match cpu.seq.step {
+            1 | 5 => read(cpu.pc),
+            2 => read(sp(cpu)),
+            3 => write(sp(cpu), (cpu.pc >> 8) as u8),
+            _ => write(sp(cpu), (cpu.pc & 0xFF) as u8),
+        },
+        decode::MODE_RTS => {
+            if cpu.seq.step == 1 || cpu.seq.step == 5 {
+                read(cpu.pc)
+            } else {
+                read(sp(cpu))
+            }
+        }
+        decode::MODE_RTI => {
+            if cpu.seq.step == 1 {
+                read(cpu.pc)
+            } else {
+                read(sp(cpu))
+            }
+        }
+        decode::MODE_PUSH => {
+            if cpu.seq.step == 1 {
+                read(cpu.pc)
+            } else {
+                write(sp(cpu), cpu.data)
+            }
+        }
+        _ => {
+            // MODE_PULL
+            if cpu.seq.step == 1 {
+                read(cpu.pc)
+            } else {
+                read(sp(cpu))
+            }
+        }
+    }
+}
+
+fn special_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (25 ≤ cpu.old.seq.mode × cpu.old.seq.mode ≤ 32
+            × (cpu.old.seq.mode ≡ 25 → specs.cycle_step.is_official_branch cpu.old.seq.op ≡ true)
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures poll_i {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        ((cpu.old.seq.mode ≡ 32 × cpu.old.seq.op ≡ 61 × cpu.old.seq.step ≡ 3)
+          ⊎ (cpu.old.seq.mode ≡ 30 × cpu.old.seq.step ≡ 5)) →
+        specs.interrupts.poll_decision_eq lat cpu.old.p ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures rel_no_poll {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        (cpu.old.seq.mode ≡ 25 × cpu.old.seq.step ≡ 2
+          × specs.instructions.branch_page_crossed cpu.old.pc cpu.old.data ≡ false) →
+        specs.interrupts.rel_no_poll_eq lat ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        (25 ≤ cpu.old.seq.mode × cpu.old.seq.mode ≤ 32) →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.mode {
+        decode::MODE_REL => rel_clock(cpu, data),
+        decode::MODE_JMP_ABS => match cpu.seq.step {
+            1 => {
+                cpu.addr_lo = data;
+                cpu.pc = cpu.pc.wrapping_add(1);
+                cpu.seq.step = 2;
+            }
+            _ => {
+                poll(cpu);
+                cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+                finish_instruction(cpu);
+            }
+        },
+        decode::MODE_JMP_IND => jmp_ind_clock(cpu, data),
+        decode::MODE_JSR => jsr_clock(cpu, data),
+        decode::MODE_RTS => rts_clock(cpu, data),
+        decode::MODE_RTI => rti_clock(cpu, data),
+        decode::MODE_PUSH => match cpu.seq.step {
+            1 => {
+                cpu.data = if cpu.seq.op == decode::OP_PHP {
+                    cpu.p | FLAG_B | FLAG_U
+                } else {
+                    cpu.a
+                };
+                cpu.seq.step = 2;
+            }
+            _ => {
+                poll(cpu);
+                cpu.s = cpu.s.wrapping_sub(1);
+                finish_instruction(cpu);
+            }
+        },
+        _ => pull_clock(cpu, data),
+    }
+}
+
+/// Branch polling quirk: polled on cycle 2 (step 1), NOT on cycle 3 (step 2),
+/// and OR-polled on cycle 4 (step 3) if page boundary is crossed.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+fn rel_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 25
+            × specs.cycle_step.is_official_branch cpu.old.seq.op ≡ true
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures rel_no_poll {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        (cpu.old.seq.step ≡ 2 × specs.instructions.branch_page_crossed cpu.old.pc cpu.old.data ≡ false) →
+        specs.interrupts.rel_no_poll_eq lat ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 25 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            poll(cpu);
+            cpu.pc = cpu.pc.wrapping_add(1);
+            if branch_taken(cpu, cpu.seq.op) {
+                cpu.data = data;
+                cpu.seq.step = 2;
+            } else {
+                finish_instruction(cpu);
+            }
+        }
+        2 => {
+            let old_hi = cpu.pc & 0xFF00;
+            let offset = (cpu.data as i8) as i32;
+            let target = ((cpu.pc as i32).wrapping_add(offset) as u16);
+            cpu.addr_hi = (target >> 8) as u8;
+            cpu.pc = old_hi | (target & 0x00FF);
+            if (target & 0xFF00) != old_hi {
+                cpu.seq.step = 3;
+            } else {
+                finish_instruction(cpu);
+            }
+        }
+        _ => {
+            poll_or(cpu);
+            cpu.pc = ((cpu.addr_hi as u16) << 8) | (cpu.pc & 0x00FF);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn jmp_ind_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 27
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 27 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.addr_hi = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.data = data;
+            // NMOS page-wrap bug: high byte wraps within the same page.
+            cpu.addr_lo = cpu.addr_lo.wrapping_add(1);
+            cpu.seq.step = 4;
+        }
+        _ => {
+            poll(cpu);
+            cpu.pc = ((data as u16) << 8) | (cpu.data as u16);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn jsr_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 28
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 28 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => {
+            cpu.addr_lo = data;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.seq.step = 3;
+        }
+        3 | 4 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            cpu.seq.step += 1;
+        }
+        _ => {
+            poll(cpu);
+            cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn rts_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 29
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 29 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => cpu.seq.step = 2,
+        2 => {
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.addr_lo = data;
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            cpu.pc = cpu.pc.wrapping_add(1);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn rti_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 30
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures poll_i {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        (cpu.old.seq.step ≡ 5) →
+        specs.interrupts.poll_decision_eq lat cpu.old.p ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 30 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => cpu.seq.step = 2,
+        2 => {
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            // RTI restores I before polling on cycle 6 -> immediate effect.
+            cpu.p = norm_p(data);
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.addr_lo = data;
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 5;
+        }
+        _ => {
+            poll(cpu);
+            cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+            finish_instruction(cpu);
+        }
+    }
+}
+
+fn pull_clock(cpu: &mut Cpu, data: u8)
+/*    ensures {
+        (cpu.old.seq.mode ≡ 32
+            × cpu.old.phase ≡ types.Phase.Exec
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false) →
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            specs.cycle_step.IKReset cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.exec_clock_special_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            specs.cycle_step.IKReset cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures poll_i {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt | types.Phase.Jammed ↦ specs.cycle_step.PhJammed ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        (cpu.old.seq.step ≡ 3) →
+        specs.interrupts.poll_decision_eq lat cpu.old.p ik0 cpu.old.vec_nmi
+            ph1 ik1 cpu.new.vec_nmi cpu.new.nmi_pending cpu.new.run_nmi cpu.new.run_irq
+        × (cpu.new.nmi_prev ≡ cpu.old.nmi_prev)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Exec →
+        cpu.old.seq.mode ≡ 32 →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhExec cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        specs.live.live_exec_ok c0 lat0 c1 lat1 «data»
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        1 => cpu.seq.step = 2,
+        2 => {
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.seq.step = 3;
+        }
+        _ => {
+            // PLP polls BEFORE restoring I -> 1-instruction delay.
+            poll(cpu);
+            if cpu.seq.op == decode::OP_PLP {
+                cpu.p = norm_p(data);
+            } else {
+                cpu.a = data;
+                set_nz(cpu, data);
+            }
+            finish_instruction(cpu);
+        }
+    }
+}

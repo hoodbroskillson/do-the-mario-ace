@@ -1,0 +1,383 @@
+//! Register writes and interrupt counters of the boards in `ntbank.rt`, where the sources are.
+//!
+//! `regs`, by chip:
+//! - 163: 0 to 11 the PPU windows ($8000-$DFFF), 12 to 14 PRG ($E000, $E800, $F000), 15 the
+//!   write protection ($F800)
+//! - VRC6: 0 to 7 CHR ($D000-$E003), 8 and 9 PRG ($8000, $C000)
+//! - VRC7: 0 to 7 CHR ($A000-$DFFF), 12 to 14 PRG ($8000, $8008 or $8010, $9000)
+//! - Sunsoft 4: 0 to 3 CHR ($8000-$BFFF), 4 and 5 nametables ($C000, $D000), 8 PRG ($F000)
+//! - UNROM 512, GTROM: in `ntbank_flash.rt`
+//! - 417: 0 to 7 CHR ($8010, $8020), 8 to 11 nametables ($8050), 12 to 14 PRG ($8000)
+//#![dialect(Rust)]
+
+use super::ntbank::{Ntbank, NtbankKind};
+use super::ntbank_n163::{N163_REST, n163_clock, n163_level, n163_step_address, n163_write};
+use super::ntbank_vrc6::{vrc6_clock, vrc6_level, vrc6_sound_write};
+use super::sound::{Sound, SoundChip};
+use super::vrc7_sound::{vrc7_sound, vrc7_sound_clock, vrc7_sound_write};
+
+/// How long a write to $6000 opens the second cartridge for: 105 units of 1,024 CPU cycles.
+/// The game checks that it is between 107,516 and 107,575 cycles.
+/// https://www.nesdev.org/wiki/INES_Mapper_068
+const LICENCE_UNITS: u16 = 105;
+
+/// A read of the data port moves the 163's address on.
+pub fn ntbank_cpu_read_vram(board: &Ntbank, vram: &mut [u8], addr: u16)
+/*    ensures sem { vram.new ≡ specs.ntbank_cpu_read_vram board.now vram.old addr }*/
+{
+    match board.kind {
+        NtbankKind::N163 => {
+            if (addr & 0xF800) == 0x4800 {
+                n163_step_address(vram);
+            }
+        }
+        NtbankKind::Unrom512 | NtbankKind::Gtrom => board.flash_after_read(vram, addr),
+        _ => {}
+    }
+}
+
+impl Ntbank {
+    pub fn set(&mut self, index: usize, value: u8)
+/*        requires inside { index < 16 }*/
+/*        ensures sem { self.new ≡ specs.ntbank_set self.old index «value» }*/
+    {
+        self.regs[index] = value;
+    }
+
+    fn write_n163(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_n163 self.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            self.set(((addr >> 11) & 0x0F) as usize, data);
+        } else if (addr & 0xF800) == 0x5000 {
+            self.irq_count = (self.irq_count & 0x7F00) | (data as u16);
+            self.irq_pending = false;
+        } else if (addr & 0xF800) == 0x5800 {
+            self.irq_count = (self.irq_count & 0x00FF) | ((data & 0x7F) as u16) * 256;
+            self.irq_ctl = data & 0x80;
+            self.irq_pending = false;
+        }
+    }
+
+    /// The three registers of the VRCs' counter: latch, control, acknowledge. Control bits:
+    /// 0 enable after an acknowledge, 1 enable, 2 count cycles rather than scanlines.
+    /// UNPINNED: that a control write with bit 1 clear leaves the prescaler alone; the page
+    /// says both that any write resets it and that one with the bit set does.
+    fn write_vrc_irq(&mut self, which: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_vrc_irq self.old which «data» }*/
+    {
+        match which {
+            0 => self.irq_latch = data,
+            1 => {
+                self.irq_pending = false;
+                self.irq_ctl = data & 0x07;
+                if (data & 0x02) != 0 {
+                    self.irq_count = self.irq_latch as u16;
+                    self.irq_scaler = 341;
+                }
+            }
+            2 => {
+                self.irq_pending = false;
+                self.irq_ctl = (self.irq_ctl & 0x05) | (self.irq_ctl & 0x01) * 2;
+            }
+            _ => {}
+        }
+    }
+
+    /// The register number within a VRC6's block of four: 26 has the two address lines crossed.
+    fn vrc6_low(&self, addr: u16) -> u16
+/*        ensures small { result < 4 }*/
+/*        ensures sem { result ≡ specs.ntbank_vrc6_low self.now addr }*/
+    {
+        match self.kind {
+            NtbankKind::Vrc6b => (addr & 0x01) * 2 + ((addr >> 1) & 0x01),
+            _ => addr & 0x03,
+        }
+    }
+
+    fn write_vrc6(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_vrc6 self.old addr «data» }*/
+    {
+        let low = self.vrc6_low(addr);
+        match addr >> 12 {
+            8 => self.set(8, data),
+            11 => if low == 3 { self.mode = data; },
+            12 => self.set(9, data),
+            13 => self.set(low as usize, data),
+            14 => self.set(4 + low as usize, data),
+            15 => self.write_vrc_irq(low, data),
+            _ => {}
+        }
+    }
+
+    fn write_vrc7(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_vrc7 self.old addr «data» }*/
+    {
+        let line = match self.kind {
+            NtbankKind::Vrc7a => addr & 0x10,
+            NtbankKind::Vrc7b => addr & 0x08,
+            _ => addr & 0x18,
+        };
+        let second = if line != 0 { 1 } else { 0 };
+        match addr >> 12 {
+            8 => self.set(12 + second, data),
+            // $9010 and $9030 are the sound chip's.
+            9 => if second == 0 { self.set(14, data); },
+            10 | 11 | 12 | 13 => self.set((((addr >> 12) - 10) as usize) * 2 + second, data),
+            14 => if second == 0 { self.mode = data; } else { self.write_vrc_irq(0, data); },
+            15 => self.write_vrc_irq(1 + second as u16, data),
+            _ => {}
+        }
+    }
+
+    fn write_sunsoft4(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_sunsoft4 self.old addr «data» }*/
+    {
+        match addr >> 12 {
+            8 | 9 | 10 | 11 | 12 | 13 => self.set(((addr >> 12) - 8) as usize, data),
+            14 => self.mode = data,
+            15 => self.set(8, data),
+            6 | 7 => match self.kind {
+                NtbankKind::Sunsoft4Dual => {
+                    if (self.regs[8] & 0x10) == 0 {
+                        self.irq_scaler = LICENCE_UNITS;
+                        self.irq_count = 0;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// 417 looks at A15, A6 to A4, A1 and A0.
+    fn write_417(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_417 self.old addr «data» }*/
+    {
+        let low = (addr & 0x0003) as usize;
+        if addr >= 0x8000 {
+            match (addr >> 4) & 0x07 {
+                0 => if low < 3 { self.set(12 + low, data); },
+                1 => self.set(low, data),
+                2 => self.set(4 + low, data),
+                3 => {
+                    self.irq_count = 0;
+                    self.irq_ctl = 1;
+                }
+                4 => {
+                    self.irq_ctl = 0;
+                    self.irq_pending = false;
+                }
+                5 => self.set(8 + low, data),
+                _ => {}
+            }
+        }
+    }
+
+    /// 326: A4 low is a PRG bank, high a page for the PPU. UNPINNED: that the four registers after
+    /// the last nametable's do nothing.
+    fn write_326(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_326 self.old addr «data» }*/
+    {
+        let slot = ((addr >> 13) & 0x03) as usize;
+        let low = (addr & 0x000F) as usize;
+        if addr >= 0x8000 {
+            if (addr & 0x0010) == 0 {
+                if slot < 3 {
+                    self.set(12 + slot, data);
+                }
+            } else if low < 12 {
+                self.set(low, data);
+            }
+        }
+    }
+
+    /// 330: the 163's registers where A10 is low, but no more PRG lines than its ROM has, and the
+    /// two halves of the counter where it is high. Bit 15 of the counter lets it count.
+    fn write_330(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_write_330 self.old addr «data» }*/
+    {
+        let index = ((addr >> 11) & 0x0F) as usize;
+        if addr >= 0x8000 {
+            if (addr & 0x0400) == 0 {
+                self.set(index, if index < 12 { data } else { data & 0x1F });
+            } else if (addr & 0x6000) == 0 {
+                self.irq_count = (self.irq_count & 0xFF00) | (data as u16);
+            } else if (addr & 0x6000) == 0x2000 {
+                self.irq_count = (self.irq_count & 0x00FF) | (data as u16) * 256;
+                self.irq_pending = false;
+            }
+        }
+    }
+
+    /// A CPU write to $4020-$FFFF, as the chip's registers see it.
+    pub fn cpu_write_reg(&mut self, prg: &[u8], addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ntbank_cpu_write_reg self.old prg.now addr «data» }*/
+    {
+        match self.kind {
+            NtbankKind::N163 => self.write_n163(addr, data),
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => self.write_vrc6(addr, data),
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => self.write_vrc7(addr, data),
+            NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => self.write_sunsoft4(addr, data),
+            NtbankKind::Unrom512 => self.write_unrom512(prg, addr, data),
+            NtbankKind::Gtrom => self.write_gtrom(prg, addr, data),
+            NtbankKind::M218 => {}
+            NtbankKind::M417 | NtbankKind::M417Long => self.write_417(addr, data),
+            NtbankKind::M326 => self.write_326(addr, data),
+            NtbankKind::M330 => self.write_330(addr, data),
+        }
+    }
+
+    /// Uses the registers as they were before the write.
+    pub fn cpu_write_vram(&self, prg: &[u8], vram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { vram.new ≡ specs.ntbank_cpu_write_vram self.now prg.now vram.old addr «data» }*/
+    {
+        match self.kind {
+            NtbankKind::N163 => n163_write(vram, addr, data),
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => {
+                vrc6_sound_write(vram, (addr >> 12) as usize, self.vrc6_low(addr) as usize, data);
+            }
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a => vrc7_sound_write(vram, addr, data),
+            NtbankKind::Unrom512 | NtbankKind::Gtrom => self.flash_store(prg, vram, addr, data),
+            _ => {}
+        }
+    }
+
+    /// The 163 counts up to $7FFF, interrupts there and stays.
+    fn clock_n163(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_clock_n163 self.old }*/
+    {
+        if (self.irq_ctl & 0x80) != 0 && self.irq_count < 0x7FFF {
+            self.irq_count = self.irq_count + 1;
+            if self.irq_count == 0x7FFF {
+                self.irq_pending = true;
+            }
+        }
+    }
+
+    fn step_vrc(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_step_vrc self.old }*/
+    {
+        if self.irq_count == 0xFF {
+            self.irq_count = self.irq_latch as u16;
+            self.irq_pending = true;
+        } else {
+            self.irq_count = self.irq_count.wrapping_add(1);
+        }
+    }
+
+    /// In scanline mode the prescaler steps the counter after 114, 114 and 113 cycles.
+    pub fn clock_vrc(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_clock_vrc self.old }*/
+    {
+        if (self.irq_ctl & 0x02) != 0 {
+            if (self.irq_ctl & 0x04) != 0 {
+                self.step_vrc();
+            } else if self.irq_scaler <= 3 {
+                self.irq_scaler = self.irq_scaler + 338;
+                self.step_vrc();
+            } else {
+                self.irq_scaler = self.irq_scaler - 3;
+            }
+        }
+    }
+
+    /// Also how long a flash chip stays busy.
+    fn clock_licence(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_clock_licence self.old }*/
+    {
+        if self.irq_scaler > 0 {
+            if self.irq_count >= 1023 {
+                self.irq_count = 0;
+                self.irq_scaler = self.irq_scaler - 1;
+            } else {
+                self.irq_count = self.irq_count + 1;
+            }
+        }
+    }
+
+    /// 417's counter never stops, and interrupts as it goes back to 0 if it may.
+    fn clock_417(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_clock_417 self.old }*/
+    {
+        let top: u16 = match self.kind {
+            NtbankKind::M417Long => 0x0FFF,
+            _ => 0x03FF,
+        };
+        if self.irq_count >= top {
+            self.irq_count = 0;
+            if self.irq_ctl != 0 {
+                self.irq_pending = true;
+            }
+        } else {
+            self.irq_count = self.irq_count + 1;
+        }
+    }
+
+    /// 330's counter carries into its own switch, and so stops at 0.
+    fn clock_330(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_clock_330 self.old }*/
+    {
+        if self.irq_count >= 0x8000 {
+            self.irq_count = self.irq_count.wrapping_add(1);
+            if self.irq_count == 0 {
+                self.irq_pending = true;
+            }
+        }
+    }
+
+    /// One CPU cycle.
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.ntbank_cpu_clock self.old }*/
+    {
+        match self.kind {
+            NtbankKind::N163 => self.clock_n163(),
+            NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => {}
+            NtbankKind::M330 => self.clock_330(),
+            NtbankKind::M417 | NtbankKind::M417Long => self.clock_417(),
+            NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom => self.clock_licence(),
+            _ => self.clock_vrc(),
+        }
+    }
+
+    /// One CPU cycle of the sound channels. Bit 6 of $E000 stops the 163's.
+    pub fn cpu_clock_vram(&self, vram: &mut [u8])
+/*        ensures sem { vram.new ≡ specs.ntbank_cpu_clock_vram self.now vram.old }*/
+    {
+        match self.kind {
+            NtbankKind::N163 => {
+                if (self.byte(12) & 0x40) == 0 {
+                    n163_clock(vram);
+                }
+            }
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => vrc6_clock(vram),
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a => vrc7_sound_clock(vram),
+            _ => {}
+        }
+    }
+
+    /// What the chip's sound channels put out.
+    pub fn sound(&self, vram: &[u8]) -> Sound
+/*        ensures sem { result ≡ specs.ntbank_sound self.now vram.now }*/
+    {
+        match self.kind {
+            NtbankKind::N163 => {
+                let on = (self.byte(12) & 0x40) == 0;
+                let level = if on { n163_level(vram) } else { N163_REST };
+                Sound { chip: SoundChip::N163, level, second: 0, third: 0 }
+            }
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => {
+                Sound { chip: SoundChip::Vrc6, level: vrc6_level(vram), second: 0, third: 0 }
+            }
+            // The board of submapper 1 has the chip and doesn't lead its sound anywhere.
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a => vrc7_sound(vram),
+            _ => Sound::silent(),
+        }
+    }
+
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.ntbank_irq self.now }*/
+    {
+        self.irq_pending
+    }
+}

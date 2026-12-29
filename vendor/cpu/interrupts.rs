@@ -1,0 +1,438 @@
+//! Interrupt detectors, polling, and the 7-cycle interrupt / BRK / RESET / JAM sequences.
+//!
+//! Reference: https://www.nesdev.org/wiki/CPU_interrupts
+//! Reference: https://www.nesdev.org/wiki/CPU_power_up_state
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+//#![dialect(Rust)]
+
+use crate::ops::{set_flag, FLAG_B, FLAG_I, FLAG_U};
+use crate::{Cpu, IntKind, Lines, Phase, Pins};
+
+/// Updates the NMI edge detector and IRQ level detector from the lines sampled
+/// at the end of a completed cycle.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+pub fn sample_lines(cpu: &mut Cpu, lines: Lines)
+/*    ensures {
+        let out = specs.interrupts.sample_lines_spec
+            (record {
+                nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+                irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+                run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+            })
+            (record { rdy = lines.rdy; reset = lines.reset; irq = lines.irq; nmi = lines.nmi }) in
+        cpu.new ≡ record cpu.old {
+            nmi_pending = out.nmi_pending;
+            nmi_prev = out.nmi_prev;
+            irq_line = out.irq_line;
+        }
+    }*/
+{
+    if lines.nmi && !cpu.nmi_prev {
+        cpu.nmi_pending = true;
+    }
+    cpu.nmi_prev = lines.nmi;
+    cpu.irq_line = lines.irq;
+}
+
+/// Polls the interrupt detectors, overwriting the polled decision.
+pub fn poll(cpu: &mut Cpu)
+/*    ensures {
+        let out = specs.interrupts.poll_spec
+            (record {
+                nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+                irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+                run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+            })
+            cpu.old.p in
+        cpu.new ≡ record cpu.old {
+            run_nmi = out.run_nmi;
+            run_irq = out.run_irq;
+        }
+    }*/
+{
+    cpu.run_nmi = cpu.nmi_pending;
+    cpu.run_irq = cpu.irq_line && (cpu.p & FLAG_I) == 0;
+}
+
+/// Polls the interrupt detectors, OR-ing into the previous decision (used on
+/// the second polling point of a page-crossing taken branch).
+pub fn poll_or(cpu: &mut Cpu)
+/*    ensures {
+        let out = specs.interrupts.poll_or_spec
+            (record {
+                nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+                irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+                run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+            })
+            cpu.old.p in
+        cpu.new ≡ record cpu.old {
+            run_nmi = out.run_nmi;
+            run_irq = out.run_irq;
+        }
+    }*/
+{
+    if cpu.nmi_pending {
+        cpu.run_nmi = true;
+    }
+    if cpu.irq_line && (cpu.p & FLAG_I) == 0 {
+        cpu.run_irq = true;
+    }
+}
+
+/// Ends an instruction: starts a pending NMI/IRQ sequence if polled, otherwise
+/// moves to `Phase::Fetch`.
+pub fn finish_instruction(cpu: &mut Cpu)
+/*    ensures {
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq | types.IntKind.Brk ↦ specs.cycle_step.IKBrk ] in
+        let out = specs.interrupts.finish_decision_spec
+            (record {
+                nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+                irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+                run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+            })
+            ik0 cpu.old.vec_nmi in
+        let ph1 : types.Phase = elim out.phase [
+            specs.cycle_step.PhFetch ↦ types.Phase.Fetch | specs.cycle_step.PhExec ↦ types.Phase.Exec
+          | specs.cycle_step.PhInterrupt ↦ types.Phase.Interrupt | specs.cycle_step.PhJammed ↦ types.Phase.Jammed ] in
+        let ik1 : types.IntKind = elim out.int_kind [
+            specs.cycle_step.IKReset ↦ types.IntKind.Reset | specs.cycle_step.IKNmi ↦ types.IntKind.Nmi
+          | specs.cycle_step.IKIrq ↦ types.IntKind.Irq | specs.cycle_step.IKBrk ↦ types.IntKind.Brk ] in
+        cpu.new ≡ record cpu.old {
+            run_nmi = out.latches.run_nmi;
+            run_irq = out.latches.run_irq;
+            seq = record cpu.old.seq { step = 0 };
+            nmi_pending = out.latches.nmi_pending;
+            phase = ph1;
+            int_kind = ik1;
+            vec_nmi = out.vec_nmi;
+        }
+    }*/
+{
+    let take_nmi = cpu.run_nmi;
+    let take_irq = cpu.run_irq;
+    cpu.run_nmi = false;
+    cpu.run_irq = false;
+    cpu.seq.step = 0;
+    if take_nmi {
+        cpu.nmi_pending = false;
+        cpu.phase = Phase::Interrupt;
+        cpu.int_kind = IntKind::Nmi;
+        cpu.vec_nmi = true;
+    } else if take_irq {
+        cpu.phase = Phase::Interrupt;
+        cpu.int_kind = IntKind::Irq;
+        cpu.vec_nmi = false;
+    } else {
+        cpu.phase = Phase::Fetch;
+    }
+}
+
+fn vector_low(cpu: &Cpu) -> u16
+/*    ensures {
+        result ≡ elim cpu.now.int_kind [
+            types.IntKind.Reset ↦ 65532
+          | _ ↦ cond cpu.now.vec_nmi 65530 65534
+        ]
+    }*/
+{
+    match cpu.int_kind {
+        IntKind::Reset => 0xFFFC,
+        _ => {
+            if cpu.vec_nmi {
+                0xFFFA
+            } else {
+                0xFFFE
+            }
+        }
+    }
+}
+
+/// Bus access driven during a cycle of `Phase::Interrupt` (BRK/IRQ/NMI/RESET).
+pub fn int_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let ik : specs.cycle_step.CpuIntKind = elim cpu.now.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhInterrupt cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            ik cpu.now.vec_nmi in
+        let bus = specs.cycle_step.int_pins core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.core_pins_data_exact core)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    let sp = 0x0100u16 | (cpu.s as u16);
+    let is_reset = match cpu.int_kind { IntKind::Reset => true, _ => false };
+    match cpu.seq.step {
+        0 => Pins { addr: cpu.pc, data: 0, write: false },
+        1 => Pins { addr: cpu.pc, data: 0, write: false },
+        2 => Pins { addr: sp, data: (cpu.pc >> 8) as u8, write: !is_reset },
+        3 => Pins { addr: sp, data: (cpu.pc & 0xFF) as u8, write: !is_reset },
+        4 => {
+            let b = match cpu.int_kind { IntKind::Brk => FLAG_B, _ => 0 };
+            Pins { addr: sp, data: (cpu.p & !FLAG_B) | FLAG_U | b, write: !is_reset }
+        }
+        5 => Pins { addr: vector_low(cpu), data: 0, write: false },
+        _ => Pins { addr: vector_low(cpu).wrapping_add(1), data: 0, write: false },
+    }
+}
+
+/// Advances one cycle of `Phase::Interrupt`. `lines` has already been sampled
+/// at the end of the cycle for steps where hijacking can occur.
+pub fn int_clock(cpu: &mut Cpu, data: u8, lines: Lines)
+/*    ensures {
+        (cpu.old.phase ≡ types.Phase.Interrupt
+            × lines.nmi ≡ false × lines.irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false) →
+        let ik : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhInterrupt cpu.old.opcode cpu.old.seq.mode cpu.old.seq.op cpu.old.seq.step
+            cpu.old.ptr cpu.old.addr_lo cpu.old.addr_hi cpu.old.data cpu.old.crossed
+            ik cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.int_clock_spec c0 «data» in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        (specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode cpu.new.seq.op cpu.new.seq.step
+            cpu.new.ptr cpu.new.addr_lo cpu.new.addr_hi cpu.new.data cpu.new.crossed
+            ik1 cpu.new.vec_nmi ≡ c1)
+        × (cpu.new.nmi_pending ≡ false)
+        × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false)
+        × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+    }*/
+/*    ensures hijack {
+        let ik : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let lat : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+        } in
+        let ls : specs.interrupts.LinesState = record {
+            rdy = lines.rdy; reset = lines.reset; irq = lines.irq; nmi = lines.nmi;
+        } in
+        specs.interrupts.hijack_step_ok cpu.old.seq.step ik cpu.old.vec_nmi lat ls
+            cpu.new.vec_nmi cpu.new.nmi_pending
+        × (cpu.new.int_kind ≡ cpu.old.int_kind)
+    }*/
+/*    ensures live {
+        cpu.old.phase ≡ types.Phase.Interrupt →
+        let ik0 : specs.cycle_step.CpuIntKind = elim cpu.old.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let ph1 : specs.cycle_step.CpuPhase = elim cpu.new.phase [
+            types.Phase.Fetch ↦ specs.cycle_step.PhFetch
+          | types.Phase.Exec ↦ specs.cycle_step.PhExec
+          | types.Phase.Interrupt ↦ specs.cycle_step.PhInterrupt
+          | types.Phase.Jammed ↦ specs.cycle_step.PhJammed
+        ] in
+        let ik1 : specs.cycle_step.CpuIntKind = elim cpu.new.int_kind [
+            types.IntKind.Reset ↦ specs.cycle_step.IKReset
+          | types.IntKind.Nmi ↦ specs.cycle_step.IKNmi
+          | types.IntKind.Irq ↦ specs.cycle_step.IKIrq
+          | types.IntKind.Brk ↦ specs.cycle_step.IKBrk
+        ] in
+        let c0 = specs.cycle_step.mk_core
+            cpu.old.a cpu.old.x cpu.old.y cpu.old.s cpu.old.p cpu.old.pc
+            specs.cycle_step.PhInterrupt cpu.old.opcode cpu.old.seq.mode
+            cpu.old.seq.op cpu.old.seq.step cpu.old.ptr cpu.old.addr_lo
+            cpu.old.addr_hi cpu.old.data cpu.old.crossed ik0 cpu.old.vec_nmi in
+        let c1 = specs.cycle_step.mk_core
+            cpu.new.a cpu.new.x cpu.new.y cpu.new.s cpu.new.p cpu.new.pc
+            ph1 cpu.new.opcode cpu.new.seq.mode
+            cpu.new.seq.op cpu.new.seq.step cpu.new.ptr cpu.new.addr_lo
+            cpu.new.addr_hi cpu.new.data cpu.new.crossed ik1 cpu.new.vec_nmi in
+        let lat0 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.old.nmi_prev;
+            nmi_pending = cpu.old.nmi_pending;
+            irq_line = cpu.old.irq_line;
+            run_nmi = cpu.old.run_nmi;
+            run_irq = cpu.old.run_irq;
+            reset_prev = cpu.old.reset_prev;
+        } in
+        let lat1 : specs.interrupts.IntLatches = record {
+            nmi_prev = cpu.new.nmi_prev;
+            nmi_pending = cpu.new.nmi_pending;
+            irq_line = cpu.new.irq_line;
+            run_nmi = cpu.new.run_nmi;
+            run_irq = cpu.new.run_irq;
+            reset_prev = cpu.new.reset_prev;
+        } in
+        let ls : specs.interrupts.LinesState = record {
+            rdy = lines.rdy;
+            reset = lines.reset;
+            irq = lines.irq;
+            nmi = lines.nmi;
+        } in
+        specs.live.live_int_ok c0 lat0 c1 lat1 «data» ls
+            cpu.old.reset_prev cpu.new.reset_prev
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+{
+    match cpu.seq.step {
+        0 => {
+            sample_lines(cpu, lines);
+            cpu.seq.step = 1;
+        }
+        1 => {
+            // Only BRK increments PC on cycle 2; IRQ/NMI/RESET suppress it.
+            let is_brk = match cpu.int_kind { IntKind::Brk => true, _ => false };
+            if is_brk {
+                cpu.pc = cpu.pc.wrapping_add(1);
+            }
+            sample_lines(cpu, lines);
+            cpu.seq.step = 2;
+        }
+        2 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            cpu.seq.step = 3;
+        }
+        3 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            // Interrupt hijacking check happens after pushing PCL and before
+            // pushing P (cycle 5). A reset keeps its vector, but it uses up the NMI as the
+            // others do: measured on https://www.nesdev.org/wiki/Visual_2A03 (docs/compare-sweep.md,
+            // R3), since the wiki's page on interrupts does not say.
+            let not_reset = match cpu.int_kind { IntKind::Reset => false, _ => true };
+            if not_reset && cpu.nmi_pending {
+                cpu.vec_nmi = true;
+            }
+            cpu.nmi_pending = false;
+            cpu.seq.step = 4;
+        }
+        4 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            cpu.seq.step = 5;
+        }
+        5 => {
+            cpu.addr_lo = data;
+            set_flag(cpu, FLAG_I, true);
+            sample_lines(cpu, lines);
+            cpu.seq.step = 6;
+        }
+        _ => {
+            cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+            sample_lines(cpu, lines);
+            cpu.run_nmi = false;
+            cpu.run_irq = false;
+            cpu.seq.step = 0;
+            cpu.phase = Phase::Fetch;
+        }
+    }
+}
+
+/// Bus access driven while halted by a JAM (KIL/STP) opcode.
+/// Observed in SingleStepTests (e.g. 02.json): pc, pc+1, $FFFF, $FFFE, $FFFE, $FFFF...
+pub fn jam_pins(cpu: &Cpu) -> Pins
+/*    ensures {
+        let core = specs.cycle_step.mk_core
+            cpu.now.a cpu.now.x cpu.now.y cpu.now.s cpu.now.p cpu.now.pc
+            specs.cycle_step.PhJammed cpu.now.opcode cpu.now.seq.mode cpu.now.seq.op cpu.now.seq.step
+            cpu.now.ptr cpu.now.addr_lo cpu.now.addr_hi cpu.now.data cpu.now.crossed
+            specs.cycle_step.IKReset cpu.now.vec_nmi in
+        let bus = specs.cycle_step.jam_pins_spec core in
+        (result.addr ≡ specs.cycle_step.bus_addr bus)
+        × (result.data ≡ specs.cycle_step.bus_data bus)
+        × (result.write ≡ specs.cycle_step.bus_write bus)
+    }*/
+{
+    let addr = match cpu.seq.step {
+        1 => cpu.pc,
+        3 => 0xFFFE,
+        4 => 0xFFFE,
+        _ => 0xFFFF,
+    };
+    Pins { addr, data: 0, write: false }
+}
+
+/// Advances one cycle while halted by a JAM opcode. Only RESET exits it.
+pub fn jam_clock(cpu: &mut Cpu, lines: Lines)
+/*    ensures {
+        (lines.nmi ≡ false × lines.irq ≡ false
+            × cpu.old.nmi_pending ≡ false × cpu.old.irq_line ≡ false
+            × cpu.old.run_nmi ≡ false × cpu.old.run_irq ≡ false) →
+        (cpu.new.a ≡ cpu.old.a) × (cpu.new.x ≡ cpu.old.x) × (cpu.new.y ≡ cpu.old.y)
+        × (cpu.new.s ≡ cpu.old.s) × (cpu.new.p ≡ cpu.old.p) × (cpu.new.pc ≡ cpu.old.pc)
+        × (cpu.new.phase ≡ cpu.old.phase) × (cpu.new.opcode ≡ cpu.old.opcode)
+        × (cpu.new.seq.mode ≡ cpu.old.seq.mode) × (cpu.new.seq.op ≡ cpu.old.seq.op)
+        × (cpu.new.ptr ≡ cpu.old.ptr) × (cpu.new.addr_lo ≡ cpu.old.addr_lo)
+        × (cpu.new.addr_hi ≡ cpu.old.addr_hi) × (cpu.new.data ≡ cpu.old.data)
+        × (cpu.new.crossed ≡ cpu.old.crossed) × (cpu.new.int_kind ≡ cpu.old.int_kind)
+        × (cpu.new.vec_nmi ≡ cpu.old.vec_nmi)
+        × (cpu.new.nmi_pending ≡ false) × (cpu.new.irq_line ≡ false)
+        × (cpu.new.run_nmi ≡ false) × (cpu.new.run_irq ≡ false)
+        × (cpu.new.reset_prev ≡ cpu.old.reset_prev)
+        × (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+    }*/
+/*    ensures extra {
+        (cpu.new.rdy_dropped ≡ cpu.old.rdy_dropped)
+        × (cpu.new.ane_const ≡ cpu.old.ane_const)
+        × (cpu.new.lxa_const ≡ cpu.old.lxa_const)
+    }*/
+/*    ensures batch3 {
+        cpu.new.seq.step ≡ specs.unofficial.jam_step cpu.old.seq.step
+    }*/
+/*    ensures whole {
+        let out = specs.interrupts.sample_lines_spec
+            (record {
+                nmi_prev = cpu.old.nmi_prev; nmi_pending = cpu.old.nmi_pending;
+                irq_line = cpu.old.irq_line; run_nmi = cpu.old.run_nmi;
+                run_irq = cpu.old.run_irq; reset_prev = cpu.old.reset_prev;
+            })
+            (record { rdy = lines.rdy; reset = lines.reset; irq = lines.irq; nmi = lines.nmi }) in
+        cpu.new ≡ record cpu.old {
+            seq = record cpu.old.seq { step = specs.unofficial.jam_step cpu.old.seq.step };
+            nmi_pending = out.nmi_pending;
+            nmi_prev = out.nmi_prev;
+            irq_line = out.irq_line;
+        }
+    }*/
+{
+    sample_lines(cpu, lines);
+    if cpu.seq.step < 5 {
+        cpu.seq.step += 1;
+    }
+}

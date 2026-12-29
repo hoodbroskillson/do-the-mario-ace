@@ -1,0 +1,176 @@
+//! Cartridges that a program fills with a game before it starts it, and which then have RAM where the game had ROM:
+//! the copiers of the late 1980s (`copier.rt`), and the multicart COOLGIRL (`coolgirl.rt`), which only does so with
+//! the pictures. In both the cartridge can answer for the nametables too.
+//#![dialect(Rust)]
+
+use super::Arrangement;
+use super::coolgirl::{CoolGirl, is_coolgirl};
+use super::copier::{Copier, CopierKind, copier_kind};
+use crate::Rom;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamCartKind {
+    Copier(CopierKind),
+    CoolGirl,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamCart {
+    Copier(Copier),
+    CoolGirl(CoolGirl),
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn ramcart_kind(mapper: u16, submapper: u8) -> Option<RamCartKind>
+/*    ensures sem { result ≡ specs.ramcart_kind mapper submapper }*/
+{
+    if is_coolgirl(mapper) {
+        return Some(RamCartKind::CoolGirl);
+    }
+    match copier_kind(mapper, submapper) {
+        Some(kind) => Some(RamCartKind::Copier(kind)),
+        None => None,
+    }
+}
+
+impl RamCart {
+    pub fn new(kind: RamCartKind, rom: &Rom) -> RamCart
+/*        ensures sem { result ≡ specs.ramcart_new kind rom.now }*/
+    {
+        match kind {
+            RamCartKind::Copier(kind) => RamCart::Copier(Copier::new(kind, rom)),
+            RamCartKind::CoolGirl => RamCart::CoolGirl(CoolGirl::new()),
+        }
+    }
+
+    /// The multicart's chip has no reset line.
+    pub fn reset(&mut self)
+/*        ensures sem { self.new ≡ specs.ramcart_reset self.old }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.reset(),
+            RamCart::CoolGirl(_) => {}
+        }
+    }
+
+    // ---- The CPU ----
+
+    pub fn cpu_read(&self, rom: &Rom, prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.ramcart_cpu_read self.now rom.now prg_ram.now vram.now addr }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_read(rom, prg_ram, vram, addr),
+            RamCart::CoolGirl(b) => b.cpu_read(&rom.prg, prg_ram, addr),
+        }
+    }
+
+    pub fn cpu_read_ack(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.ramcart_cpu_read_ack self.old addr }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_read_ack(addr),
+            RamCart::CoolGirl(b) => b.cpu_read_ack(addr),
+        }
+    }
+
+    pub fn cpu_write_ram(&self, rom: &Rom, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { prg_ram.new ≡ specs.ramcart_cpu_write_ram self.now rom.now prg_ram.old addr «data» }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_write_ram(rom, prg_ram, addr, data),
+            RamCart::CoolGirl(b) => b.cpu_write_ram(prg_ram, addr, data),
+        }
+    }
+
+    pub fn cpu_write_vram(&self, rom: &Rom, vram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { vram.new ≡ specs.ramcart_cpu_write_vram self.now rom.now vram.old addr «data» }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_write_vram(rom, vram, addr, data),
+            RamCart::CoolGirl(_) => {}
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.ramcart_cpu_write_reg self.old addr «data» }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_write_reg(addr, data),
+            RamCart::CoolGirl(b) => b.cpu_write_reg(addr, data),
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.ramcart_cpu_clock self.old }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.cpu_clock(),
+            RamCart::CoolGirl(b) => b.cpu_clock(),
+        }
+    }
+
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.ramcart_irq self.now }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.irq(),
+            RamCart::CoolGirl(b) => b.irq(),
+        }
+    }
+
+    // ---- The PPU ----
+
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.ramcart_ppu_addr self.old addr }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.ppu_addr(addr),
+            RamCart::CoolGirl(b) => b.ppu_addr(addr),
+        }
+    }
+
+    pub fn ppu_read_step(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.ramcart_ppu_read_step self.old addr }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.ppu_read_step(addr),
+            RamCart::CoolGirl(b) => b.ppu_read_step(addr),
+        }
+    }
+
+    pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+/*        ensures sem { result ≡ specs.ramcart_ppu_read self.now chr.now chr_ram.now ciram.now addr }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.ppu_read(chr, chr_ram, ciram, addr),
+            RamCart::CoolGirl(b) => b.ppu_read(chr_ram, ciram, addr),
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { chr_ram.new ≡ specs.ramcart_ppu_write_chr self.now chr.now chr_ram.old addr «data» }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+            RamCart::CoolGirl(b) => b.ppu_write_chr(chr_ram, addr, data),
+        }
+    }
+
+    pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
+/*        ensures sem { ciram.new ≡ specs.ramcart_ppu_write_ciram self.now addr «data» ciram.old }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.ppu_write_ciram(ciram, addr, data),
+            RamCart::CoolGirl(b) => b.ppu_write_ciram(ciram, addr, data),
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.ramcart_arrangement self.now }*/
+    {
+        match self {
+            RamCart::Copier(b) => b.arrangement(),
+            RamCart::CoolGirl(b) => b.arrangement(),
+        }
+    }
+}

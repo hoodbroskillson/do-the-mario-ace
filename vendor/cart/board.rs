@@ -1,0 +1,406 @@
+//! Cartridge board implementations and shared addressing helpers.
+//#![dialect(Rust)]
+
+pub mod action53;
+pub mod axrom;
+pub mod bnrom;
+pub mod camerica;
+pub mod cnrom;
+pub mod colordreams;
+pub mod coolgirl;
+pub mod coolgirl_clock;
+pub mod coolgirl_high;
+pub mod coolgirl_line;
+pub mod coolgirl_write;
+pub mod copier;
+pub mod copier_write;
+pub mod cprom;
+pub mod disk;
+pub mod disk_write;
+pub mod menu;
+pub mod menu_write;
+pub mod outer;
+pub mod outer_write;
+pub mod event;
+pub mod fcg;
+pub mod fcg_serial;
+pub mod exp;
+pub mod exp_latch;
+pub mod exp_latch_write;
+pub mod exp_mmc3;
+pub mod exp_mmc3_write;
+pub mod exp_regs;
+pub mod exp_mmc1;
+pub mod exp_vrc;
+pub mod exp_lone;
+pub mod exp_host;
+pub mod exp_onebus;
+pub mod exp_onebus_write;
+pub mod guise;
+pub mod fds;
+pub mod fds_drive;
+pub mod fds_sound;
+pub mod fme7;
+pub mod fme7_sound;
+pub mod gxrom;
+pub mod irem78;
+pub mod jy;
+pub mod jy_mmc3;
+pub mod jy_units;
+pub mod latch;
+pub mod mmc1;
+pub mod mmc24;
+pub mod mmc3;
+pub mod mmc3x;
+pub mod mmc3x_write;
+pub mod mmc3port;
+pub mod mmc3port_write;
+pub mod mmc3clone;
+pub mod mmc3clone_write;
+pub mod mmc3ext;
+pub mod mmc3ext_write;
+pub mod counted;
+pub mod counted_write;
+pub mod autochr;
+pub mod autochr_write;
+pub mod microwire;
+pub mod mmc1multi;
+pub mod mmc1multi_write;
+pub mod lone;
+pub mod lone_write;
+pub mod multichip;
+pub mod multichip_write;
+pub mod mmc3vram;
+pub mod mmc3vram_555;
+pub mod mmc3chip;
+pub mod mmc3chip_flash;
+pub mod mmc3chip_latch;
+pub mod mmc3multi;
+pub mod mmc3multi_write;
+pub mod mmc5;
+pub mod mmc5_ppu;
+pub mod mmc5_sound;
+pub mod opll;
+pub mod vrc7_sound;
+pub mod multi;
+pub mod multi_write;
+pub mod nina001;
+pub mod nrom;
+pub mod ntbank;
+pub mod ntbank_flash;
+pub mod ntbank_n163;
+pub mod ntbank_vrc6;
+pub mod ntbank_write;
+pub mod paged;
+pub mod paged_irq;
+pub mod paged_key;
+pub mod paged_low;
+pub mod paged_rambo;
+pub mod paged_write;
+pub mod pic;
+pub mod ramcart;
+pub mod sound;
+pub mod tilebank;
+pub mod txsrom;
+pub mod unrom180;
+pub mod uxrom;
+pub mod vrc24;
+pub mod vrc5;
+pub mod vrcclone;
+pub mod vrcclone_write;
+
+/// Dynamic nametable arrangement produced by a board.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrangement {
+    Horizontal,
+    Vertical,
+    SingleLower,
+    SingleUpper,
+    FourScreen,
+}
+
+/// Human-readable board name for a mapper number.
+pub fn name(mapper: u16) -> &'static str {
+    match mapper {
+        0 => "NROM",
+        1 | 155 | 161 => "MMC1",
+        2 => "UxROM",
+        3 => "CNROM",
+        4 => "MMC3",
+        5 => "MMC5",
+        7 => "AxROM",
+        9 => "MMC2",
+        10 => "MMC4",
+        11 => "Color Dreams",
+        13 => "CPROM",
+        21 | 23 | 25 | 27 => "VRC2/VRC4",
+        22 => "VRC2a",
+        28 => "Action 53",
+        30 => "UNROM 512",
+        34 => "BNROM/NINA-001",
+        38 | 70 | 72 | 86 | 87 | 89 | 92 | 93 | 94 | 97 | 101 | 107 | 113 | 133 | 140 | 144 | 145 | 148
+        | 149 | 152 | 184 | 185 | 240 | 241 | 39 | 77 | 96 => "single latch",
+        79 | 146 => "NINA-03/06",
+        18 => "SS 88006",
+        32 => "Irem G-101",
+        33 | 48 => "Taito TC0190/TC0690",
+        36 | 132 | 173 => "TXC 05-00002-010",
+        65 => "Irem H3001",
+        67 => "Sunsoft 3",
+        73 => "VRC3",
+        75 | 151 => "VRC1",
+        76 | 88 | 95 | 154 | 206 => "Namco 108",
+        136 | 147 | 172 => "JV001",
+        109 | 135 | 137 | 138 | 139 | 141 => "Sachen 8259",
+        110 | 150 | 243 => "Sachen 74LS374N",
+        210 => "Namco 175/340",
+        218 => "Single-chip",
+        326 | 330 | 417 => "copy of a licensed game",
+        64 | 158 => "RAMBO-1",
+        66 => "GxROM",
+        69 => "FME-7",
+        71 => "Camerica",
+        78 => "Irem 74HC161/32",
+        105 => "NES-EVENT",
+        111 => "GTROM",
+        118 => "TxSROM",
+        180 => "UNROM 180",
+        232 => "Quattro",
+        _ => rarer_name(mapper),
+    }
+}
+
+fn rarer_name(mapper: u16) -> &'static str {
+    match mapper {
+        80 | 207 => "Taito X1-005",
+        82 | 552 => "Taito X1-017",
+        112 => "NTDEC 112",
+        37 | 44 | 45 | 47 | 49 | 52 | 131 | 205 | 251 | 367 | 410 | 472 | 473 => "MMC3 multicart",
+        74 | 119 | 191 | 192 | 194 | 245 | 262 => "MMC3 with CHR RAM",
+        114 | 115 | 123 | 182 | 187 | 189 | 196 | 197 | 248 | 250 | 254 => "MMC3 clone",
+        156 => "DIS23C01",
+        15 | 41 | 46 | 54 | 57 | 58 | 59 | 60 | 61 | 62 | 129 | 200 | 201 | 202 | 203 | 212 | 213 | 221
+        | 225 | 226 | 227 | 228 | 229 | 230 | 231 | 234 | 242 | 255 | 290 | 301 => "multicart",
+        40 | 42 | 43 | 50 | 103 | 108 | 120 | 125 | 142 | 302 | 303 | 304 | 305 | 306 | 307
+        | 309 | 312 | 346 | 347 | 357 | 368 | 415 | 416 | 522 | 535 | 538 | 539 | 548 | 549 | 554 => "disk game",
+        56 | 106 => "SMB3 copy",
+        143 => "Sachen NROM",
+        177 | 178 => "Henggedianzi",
+        188 => "Karaoke Studio",
+        16 => "Bandai FCG",
+        19 => "Namco 163",
+        24 | 26 => "VRC6",
+        68 => "Sunsoft 4",
+        85 => "VRC7",
+        153 => "BA-JUMP2",
+        157 => "Datach",
+        159 => "LZ93D50",
+        190 => "Zemina 190",
+        193 => "NTDEC TC-112",
+        246 => "G0151-1",
+        365 => "Asder PC-95",
+        595 => "NES-4MROM-512",
+        547 => "VRC5",
+        102 | 284 => "UNL-DripGame",
+        495 => "N-46",
+        560 => "C/E BASIC",
+        _ => multicart_name(mapper),
+    }
+}
+
+/// The boards of `menu.rt` and `outer.rt`.
+fn multicart_name(mapper: u16) -> &'static str {
+    match mapper {
+        29 => "RET-CUFROM",
+        31 => "NSF subset",
+        81 => "N715021",
+        122 => "JY043",
+        166 | 167 => "Subor computer",
+        409 => "DPCMcart",
+        216 => "Magic Jewelry II/Bonza",
+        244 => "Decathlon",
+        329 => "Keyboard Transformer",
+        418 => "821007C",
+        474 => "NROM-383/368",
+        515 => "Family Noraebang",
+        517 => "Kkachi-wa Nolae Chingu",
+        429 => "FCFC1",
+        521 => "DREAMTECH01",
+        533 => "Sachen 3014",
+        63 | 128 | 174 | 214 | 217 | 235 | 236 | 237 | 261 | 265 | 271 | 274 | 277 | 279 | 280 | 285 | 286 | 288 | 289 | 293 | 294
+        | 299 | 300 | 310 | 314 | 319 | 320 | 324 | 332 | 335 | 336 | 337 | 338 | 340 | 341 | 349 | 350 | 375
+        | 378 | 379 | 380 | 381 | 382 | 385 | 389 | 390 | 396 | 402 | 403 | 414 | 434 | 435 | 437 | 438
+        | 431 | 439 | 449 | 453 | 454 | 470 | 481 | 487 | 493 | 519 | 541 => "multicart",
+        126 | 134 | 259 | 267 | 287 | 291 | 315 | 321 | 322 | 327 | 334 | 339 | 344 | 345 | 348 | 361
+        | 364 | 366 | 372 | 373 | 376 | 377 | 391 | 392 | 393 | 395 | 401 | 412 | 420 | 422 | 430 | 432
+        | 441 | 443 | 444 | 457 | 458 | 460 | 534 => "MMC3 multicart",
+        260 | 313 | 333 | 353 | 370 | 383 | 411 | 445 | 455 | 456 | 467 | 516 | 545 => "MMC3 multicart",
+        12 | 121 | 165 | 195 | 198 | 199 | 208 | 215 | 219 | 223 | 238 | 249 | 258 | 263 | 325 | 369 | 399 | 513
+        | 536 | 537 => "MMC3 clone",
+        394 => "Realtec HSK007",
+        35 | 90 | 160 | 209 | 211 | 281 | 282 | 295 | 358 | 363 | 386 | 387 | 388 | 397 | 421 => "J.Y. ASIC",
+        183 | 222 | 252 | 253 | 266 | 272 | 273 | 298 | 308 | 362 | 384 | 398 | 447 | 448 | 450 | 520
+        | 524 | 525 | 527 | 528 | 529 | 530 | 542 | 544 => "VRC clone",
+        176 | 179 | 224 | 268 | 523 => "extended MMC3",
+        83 | 91 | 104 | 117 | 168 | 264 | 328 | 359 | 471 | 526 | 540 => "board with a counter",
+        162 | 163 | 164 | 257 | 371 | 497 | 514 | 518 | 558 => "board that switches CHR RAM",
+        297 | 323 | 374 | 404 | 461 | 543 | 550 => "MMC1 multicart",
+        14 | 116 | 351 | 556 => "several chips in one",
+        269 | 356 | 512 => "MMC3 with more video memory",
+        555 => "Nintendo Campus Challenge 1991",
+        99 => "Vs. System",
+        355 => "3D-BLOCK",
+        20 => "Famicom Disk System",
+        6 | 8 | 17 => "Front Fareast Magic Card",
+        561 => "Bung Super Game Doctor",
+        562 => "Venus Turbo Game Doctor",
+        342 => "COOLGIRL",
+        292 | 406 | 451 | 594 => "MMC3 with one more chip",
+        55 | 170 | 551 | 553 => "single-game board",
+        51 | 53 | 130 | 175 | 204 | 233 | 283 | 331 | 352 | 354 | 360 | 400 | 428 | 433 | 452 | 500 | 501 | 502 => "multicart with its own logic",
+        _ => experimental_name(mapper),
+    }
+}
+
+/// The boards of `exp.rt`.
+fn experimental_name(mapper: u16) -> &'static str {
+    match mapper {
+        475 | 478 | 480 | 484 | 490 | 503 | 504 | 505 | 506 | 507 | 508 | 509 | 510 | 511 | 566 | 567 | 568
+        | 569 | 572 | 578 | 596 | 597 | 616 | 618 | 620 | 629 | 630 | 631 => "MMC3 with a register beside it",
+        181 => "CNROM with a lock",
+        486 => "KS7009",
+        557 => "NTDEC 2718",
+        466 => "Keybyte Computer",
+        256 => "OneBus console",
+        270 => "OneBus console with outer banks",
+        408 => "Konami Arcade Advanced's console",
+        436 => "ZLX-08",
+        446 => "SMD172B_FPGA",
+        468 => "BlazePro multicart",
+        84 => "PC-SMB2J",
+        100 => "Nesticle's MMC3",
+        171 => "KS-7058 of other emulators",
+        186 => "Study Box",
+        413 => "Super Russian Roulette",
+        636 => "latch with a serial EEPROM and speech",
+        559 | 563 | 565 | 570 | 571 | 617 | 635 => "VRC4 with something beside it",
+        483 | 498 | 499 | 546 | 613 | 621 | 637 | 638 => "MMC1 with a register beside it",
+        476 => "Croaky Karaoke",
+        459 | 462 | 463 | 464 | 465 | 477 | 482 | 485 | 488 | 489 | 491 | 492 | 494 | 564 | 573 | 574 | 575 | 576
+        | 577 | 579 | 580 | 581 | 582 | 583 | 584 | 585 | 586 | 589 | 590 | 591 | 592 | 599 | 603 | 606 | 607 | 608
+        | 610 | 611 | 612 | 619 | 622 | 623 | 624 | 625 | 626 | 627 | 628 | 632 | 633 | 634 | 639 | 239 | 343 | 587
+        | 588 | 598 | 605 | 609 | 614 | 615 | 640 => "multicart",
+        _ => "unknown",
+    }
+}
+
+/// Whether nobody has described the board, as far as we could find: what it does here is what another
+/// emulator does, and nothing says that a cartridge does the same. Those of `exp.rt` come from an
+/// emulator's source, the others from watching emulators run test images (`docs/boards.md`).
+pub fn experimental(mapper: u16, submapper: u8) -> bool {
+    match mapper {
+        53 | 170 | 175 | 204 | 238 | 258 | 259 | 377 | 420 | 421 | 428 | 500 | 501 | 502 | 636 => true,
+        _ => match exp::exp_board(mapper, submapper) {
+            Some(_) => true,
+            None => false,
+        },
+    }
+}
+
+/// Byte offset inside a ROM or RAM buffer for a bank of `bank_size` bytes
+/// (must be a power of two). Caller must ensure `len > 0`.
+pub fn bank_offset(len: usize, bank_size: usize, bank: usize, addr: u16) -> usize
+/*    requires non_zero { (0 < len) × (0 < bank_size) }*/
+/*    ensures inside { result < len }*/
+/*    ensures sem { result ≡ specs.bank_offset len bank_size bank addr }*/
+{
+    let banks = len / bank_size;
+    let offset = (addr as usize) & (bank_size - 1);
+    if banks == 0 {
+        (addr as usize) % len
+    } else {
+        ((bank % banks) * bank_size + offset) % len
+    }
+}
+
+/// Index of the last full bank of `bank_size` bytes, or 0 if smaller.
+pub fn last_bank(len: usize, bank_size: usize) -> usize
+/*    requires non_zero { 0 < bank_size }*/
+/*    ensures sem { result ≡ specs.last_bank len bank_size }*/
+{
+    let banks = len / bank_size;
+    if banks == 0 { 0 } else { banks - 1 }
+}
+
+/// Index of the second-to-last full bank of `bank_size` bytes, or 0 if fewer than two.
+pub fn second_last_bank(len: usize, bank_size: usize) -> usize
+/*    requires non_zero { 0 < bank_size }*/
+/*    ensures sem { result ≡ specs.second_last_bank len bank_size }*/
+{
+    let banks = len / bank_size;
+    if banks < 2 { 0 } else { banks - 2 }
+}
+
+/// Reads PRG RAM at `$6000-$7FFF`, reduced modulo its length. `None` if absent.
+pub fn read_prg_ram(prg_ram: &[u8], addr: u16) -> Option<u8>
+/*    requires in_range { 24576 ≤ addr }*/
+/*    ensures sem { result ≡ specs.read_prg_ram prg_ram.now addr }*/
+{
+    if prg_ram.is_empty() {
+        None
+    } else {
+        Some(prg_ram[(addr as usize - 0x6000) % prg_ram.len()])
+    }
+}
+
+/// Writes PRG RAM at `$6000-$7FFF`, reduced modulo its length. No-op if absent.
+pub fn write_prg_ram(prg_ram: &mut [u8], addr: u16, data: u8)
+/*    requires in_range { 24576 ≤ addr }*/
+/*    ensures sem { prg_ram.new ≡ specs.write_prg_ram prg_ram.old addr «data» }*/
+{
+    if !prg_ram.is_empty() {
+        let at = (addr as usize - 0x6000) % prg_ram.len();
+        prg_ram[at] = data;
+    }
+}
+
+/// Reads a byte from CHR ROM if present, otherwise CHR RAM. With neither the pins keep the low byte of the address.
+/// https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
+pub fn read_chr(chr: &[u8], chr_ram: &[u8], bank_size: usize, bank: usize, addr: u16) -> u8
+/*    requires non_zero { 0 < bank_size }*/
+/*    ensures sem { result ≡ specs.read_chr chr.now chr_ram.now bank_size bank addr }*/
+{
+    if !chr.is_empty() {
+        chr[bank_offset(chr.len(), bank_size, bank, addr)]
+    } else if !chr_ram.is_empty() {
+        chr_ram[bank_offset(chr_ram.len(), bank_size, bank, addr)]
+    } else {
+        (addr & 0xFF) as u8
+    }
+}
+
+/// Writes a byte to CHR RAM if CHR ROM is absent and CHR RAM is non-empty.
+pub fn write_chr(chr: &[u8], chr_ram: &mut [u8], bank_size: usize, bank: usize, addr: u16, data: u8)
+/*    requires non_zero { 0 < bank_size }*/
+/*    ensures sem { chr_ram.new ≡ specs.write_chr chr.now chr_ram.old bank_size bank addr «data» }*/
+{
+    if chr.is_empty() && !chr_ram.is_empty() {
+        let at = bank_offset(chr_ram.len(), bank_size, bank, addr);
+        chr_ram[at] = data;
+    }
+}
+
+/// Maps a `$2000-$3EFF` address into the console's 2 KiB nametable RAM.
+pub fn ciram_index(arrangement: Arrangement, addr: u16) -> usize
+/*    ensures inside { result < 2048 }*/
+/*    ensures sem { result ≡ specs.ciram_index arrangement addr }*/
+{
+    let offset = (addr as usize) & 0x0FFF;
+    match arrangement {
+        Arrangement::Horizontal => ((offset >> 1) & 0x400) | (offset & 0x3FF),
+        Arrangement::Vertical => offset & 0x7FF,
+        Arrangement::SingleLower => offset & 0x3FF,
+        Arrangement::SingleUpper => 0x400 | (offset & 0x3FF),
+        Arrangement::FourScreen => offset & 0x7FF,
+    }
+}

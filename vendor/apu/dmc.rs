@@ -1,0 +1,279 @@
+//! APU Delta Modulation Channel (DMC, $4010-$4013).
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_DMC
+//#![dialect(Rust)]
+
+/// NTSC DMC rate periods in CPU cycles, indexed by bits 3-0 of $4010.
+/// https://www.nesdev.org/wiki/APU_DMC
+const DMC_RATE_NTSC: [u16; 16] = [
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+];
+
+/// PAL DMC rate periods in CPU cycles, indexed by bits 3-0 of $4010.
+/// https://www.nesdev.org/wiki/APU_DMC
+/// UNPINNED: no hardware test ROM in the suite measures PAL DMC rates (only
+/// `prefix_apu.a` mentions `$4010`); entries 0, 8 and 15 ±1 pass every hardware test.
+/// `tests/test_pin_apu.py::PalTablePinTests::test_dmc_rate_table_pal_all_16`
+/// checks all 16 entries against the NESdev table (docs/pinning.md).
+const DMC_RATE_PAL: [u16; 16] = [
+    398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50,
+];
+
+/// CPU cycles left on the timer when reset lets go of the APU, on a PUT cycle.
+///
+/// The timer is a 9-bit LFSR that never stops. While reset is held it can
+/// neither reload nor shift in a 1, so it empties to 0. From 0 it takes 512 APU
+/// cycles to reach its reload state, whatever the rate, so the first tick is
+/// the GET half of the 512th APU cycle: CPU cycle 1023, counting from 0.
+/// - Chip netlist, `DPCM_FreqLFSR`: https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
+/// - "DMC LFSR: 0?" at power: https://www.nesdev.org/wiki/CPU_power_up_state
+///
+/// The value has to be odd: AccuracyCoin's `Explicit DMA Abort`, `Implicit DMA
+/// Abort` and `DMC Reload Timing` fail when the timer reloads on PUT cycles.
+/// UNPINNED otherwise: no test ROM measures it, and the wiki marks it with a
+/// question mark and as perhaps depending on the chip's revision.
+const DMC_RESET_TIMER: u16 = 1023;
+
+/// Delta Modulation Channel: timer, memory reader state, sample buffer,
+/// output shift register, 7-bit output level, looping, and IRQ flag.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dmc {
+    pub pal: bool,
+    pub irq_enable: bool,
+    pub irq_flag: bool,
+    pub loop_flag: bool,
+    pub rate_index: u8,
+    pub timer_counter: u16,
+    /// 7-bit DAC output level (0-127).
+    pub output_level: u8,
+    /// Sample start address: `$C000 + (A * 64)`.
+    pub sample_address: u16,
+    /// Sample length in bytes: `(L * 16) + 1`.
+    pub sample_length: u16,
+    /// Memory reader current address (wraps $FFFF -> $8000).
+    pub current_address: u16,
+    /// Memory reader bytes remaining.
+    pub bytes_remaining: u16,
+    /// 1-byte sample buffer filled by `supply`.
+    pub sample_buffer: Option<u8>,
+    /// Output unit 8-bit right shift register.
+    pub shift_register: u8,
+    /// Output unit bits remaining (0-8).
+    pub bits_remaining: u8,
+    /// Output unit silence flag.
+    pub silence: bool,
+/*    pub ghost rate_index_bound: { rate_index ≤ 15 },*/
+/*    pub ghost timer_counter_bound: { timer_counter < 65536 },*/
+/*    pub ghost output_level_bound: { output_level ≤ 127 },*/
+/*    pub ghost sample_address_bound: { sample_address < 65536 },*/
+/*    pub ghost sample_length_bound: { sample_length < 65536 },*/
+/*    pub ghost current_address_bound: { current_address < 65536 },*/
+/*    pub ghost bytes_remaining_bound: { bytes_remaining < 65536 },*/
+/*    pub ghost bits_remaining_bound: { bits_remaining ≤ 8 },*/
+}
+
+impl Dmc {
+    pub fn power_on(pal: bool) -> Dmc
+/*        ensures sem { result ≡ specs.dmc_power_on pal }*/
+    {
+        Dmc {
+            pal,
+            irq_enable: false,
+            irq_flag: false,
+            loop_flag: false,
+            rate_index: 0,
+            // `Apu::odd_cycle` is false (PUT) at power-on and every rate is
+            // even, so the timer always reloads on GET cycles.
+            timer_counter: DMC_RESET_TIMER,
+            output_level: 0,
+            sample_address: 0xC000,
+            sample_length: 1,
+            current_address: 0xC000,
+            bytes_remaining: 0,
+            sample_buffer: None,
+            shift_register: 0,
+            bits_remaining: 8,
+            silence: true,
+        }
+    }
+
+    /// The reset line was asserted. The rate, the flags and the sample's
+    /// address and length keep their values, and `$4011` keeps its lowest bit.
+    /// The output unit starts again: reset clears the timer, the bit counter,
+    /// the shift register and the flip-flops that say the buffer and the shift
+    /// register hold data (`DPCM_FreqLFSR`, `DPCM_SampleBitCounter`,
+    /// `DPCM_SampleBuffer`, `DPCM_SampleBufferControl`).
+    /// https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    /// The timer reloads on GET cycles afterwards as before; which of the two
+    /// neighbouring ones comes first after a reset on a GET cycle is UNPINNED.
+    pub fn reset(&mut self, odd_cycle: bool)
+/*        ensures sem { self.new ≡ specs.dmc_reset self.old odd_cycle }*/
+    {
+        self.output_level &= 0x01;
+        self.timer_counter = if odd_cycle { DMC_RESET_TIMER + 1 } else { DMC_RESET_TIMER };
+        self.sample_buffer = None;
+        self.shift_register = 0;
+        self.bits_remaining = 8;
+        self.silence = true;
+    }
+
+    pub fn rate_value(&self) -> u16
+/*        ensures sem { result ≡ specs.dmc_rate_value self.now }*/
+    {
+        let index = (self.rate_index & 0x0F) as usize;
+        if self.pal {
+            DMC_RATE_PAL[index]
+        } else {
+            DMC_RATE_NTSC[index]
+        }
+    }
+
+    /// Writes register offset 0-3 ($4010-$4013).
+    /// Note (UNPINNED, not modeled): NESdev documents that if the automatic DMC
+    /// playback unit clocks the output counter on the same cycle as a `$4011`
+    /// write, "the output level is occasionally not changed properly." Because
+    /// no exact cycle-level rule or test ROM pins it and `output_level` is
+    /// unobservable through the CPU interface, `$4011` is applied directly here.
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub fn write(&mut self, reg: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.dmc_write self.old reg «data» }*/
+    {
+        match reg {
+            0 => {
+                self.irq_enable = (data & 0x80) != 0;
+                if !self.irq_enable {
+                    self.irq_flag = false;
+                }
+                self.loop_flag = (data & 0x40) != 0;
+                self.rate_index = data & 0x0F;
+            }
+            1 => {
+                self.output_level = data & 0x7F;
+            }
+            2 => {
+                self.sample_address = 0xC000u16.wrapping_add((data as u16) << 6);
+            }
+            3 => {
+                self.sample_length = ((data as u16) << 4).wrapping_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Called on every write to $4015. Always clears the DMC IRQ flag; clears
+    /// bytes_remaining if disabled, or restarts the sample if enabled and no
+    /// bytes remain.
+    /// https://www.nesdev.org/wiki/APU#Status
+    pub fn set_enabled(&mut self, enabled: bool)
+/*        ensures sem { self.new ≡ specs.dmc_set_enabled self.old enabled }*/
+    {
+        self.irq_flag = false;
+        if !enabled {
+            self.bytes_remaining = 0;
+        } else if self.bytes_remaining == 0 {
+            self.current_address = self.sample_address;
+            self.bytes_remaining = self.sample_length;
+        }
+    }
+
+    /// Address the console should fetch for the sample buffer, if any.
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub fn request(&self) -> Option<u16>
+/*        ensures sem { result ≡ specs.dmc_request self.now }*/
+    {
+        if self.sample_buffer.is_none() && self.bytes_remaining > 0 {
+            Some(self.current_address)
+        } else {
+            None
+        }
+    }
+
+    /// Supplies the fetched sample byte to the memory reader.
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub fn supply(&mut self, data: u8)
+/*        ensures sem { self.new ≡ specs.dmc_supply self.old «data» }*/
+    {
+        if self.sample_buffer.is_some() || self.bytes_remaining == 0 {
+            return;
+        }
+        self.sample_buffer = Some(data);
+        if self.current_address == 0xFFFF {
+            self.current_address = 0x8000;
+        } else {
+            self.current_address = self.current_address.wrapping_add(1);
+        }
+        self.bytes_remaining = self.bytes_remaining.wrapping_sub(1);
+        if self.bytes_remaining == 0 {
+            if self.loop_flag {
+                self.current_address = self.sample_address;
+                self.bytes_remaining = self.sample_length;
+            } else if self.irq_enable {
+                self.irq_flag = true;
+            }
+        }
+    }
+
+    /// Clocks the DMC timer (called once every CPU cycle).
+    /// Rate table values are exact CPU cycles between output unit ticks.
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub fn clock_timer(&mut self)
+/*        ensures sem { self.new ≡ specs.dmc_clock_timer self.old }*/
+    {
+        if self.timer_counter == 0 {
+            let period = self.rate_value();
+            self.timer_counter = period.wrapping_sub(1);
+            self.clock_output_unit();
+        } else {
+            self.timer_counter = self.timer_counter.wrapping_sub(1);
+        }
+    }
+
+    /// Steps the DMC output unit: applies LSB to the 7-bit level (when not
+    /// silenced), shifts right, and reloads from the sample buffer after 8
+    /// bits.
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub(crate) fn clock_output_unit(&mut self)
+/*        ensures sem { self.new ≡ specs.dmc_clock_output_unit self.old }*/
+    {
+        if !self.silence {
+            if (self.shift_register & 1) != 0 {
+                if self.output_level <= 125 {
+                    self.output_level = self.output_level.wrapping_add(2);
+                }
+            } else if self.output_level >= 2 {
+                self.output_level = self.output_level.wrapping_sub(2);
+            }
+        }
+        self.shift_register >>= 1;
+        if self.bits_remaining > 0 {
+            self.bits_remaining = self.bits_remaining.wrapping_sub(1);
+        }
+        if self.bits_remaining == 0 {
+            self.bits_remaining = 8;
+            match self.sample_buffer {
+                Some(byte) => {
+                    self.sample_buffer = None;
+                    self.shift_register = byte;
+                    self.silence = false;
+                }
+                None => {
+                    self.silence = true;
+                }
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool
+/*        ensures sem { result ≡ specs.dmc_is_active self.now }*/
+    {
+        self.bytes_remaining > 0
+    }
+
+    pub fn output(&self) -> u8
+/*        ensures { result ≤ 127 }*/
+/*        ensures sem { result ≡ specs.dmc_output self.now }*/
+    {
+        self.output_level
+    }
+}

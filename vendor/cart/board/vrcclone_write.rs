@@ -1,0 +1,408 @@
+//! What the boards of `vrcclone.rt` keep from a write, their RAM, and their interrupts. The pages
+//! are listed there.
+//!
+//! `regs`, by board:
+//! - 183: 0 the PRG page at $6000.
+//! - 266: 0 PRG A15 and A16, as bits 2 and 3; 1 the converter's four bits, which make no sound here.
+//! - 272: 0 the PAL's mirroring; 1 whether it counts.
+//! - 273: 0 the counter; 1 whether it counts.
+//! - 308: 0 the high counter; 1 whether it counts.
+//! - 384, 447, 448, 450: 0 the outer bank; 448: 1 the AOROM's register.
+//! - 398: 0 the address lines A6 and A7 of the last write to ROM.
+//! - 524: 1 whether it counts.
+//! - 525: 0 PRG; 1 mirroring; 8 to 15 CHR.
+//! - 528: 0 to 12 the FME-7's registers of those numbers; 13 the chosen game.
+//! - 529: 15 whether there is a serial EEPROM.
+//! - 542: 0 whether the console's RAM is among the tiles.
+//! - 544: 0 where the CHR RAM is; 1 the PRG page at $C000; 4 to 7 a page for each nametable.
+//#![dialect(Rust)]
+
+use super::microwire::microwire_drive;
+use super::write_prg_ram;
+use super::vrcclone::{VrcClone, VrcCloneKind};
+
+impl VrcClone {
+    /// Whether the board has RAM at $6000 that no chip turns off. UNPINNED: 252's, 253's and
+    /// 544's, whose pages mention no switch.
+    pub fn own_ram(&self) -> bool
+/*        ensures sem { result ≡ specs.vrcclone_own_ram self.now }*/
+    {
+        match self.kind {
+            VrcCloneKind::M252 | VrcCloneKind::M253 | VrcCloneKind::M544 => true,
+            VrcCloneKind::M528 => self.byte(8) == 1,
+            _ => false,
+        }
+    }
+
+    /// Whether the chip answers at `addr`, from $6000 to $7FFF, for its RAM or a VRC2's latch.
+    pub fn chip_ram(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.vrcclone_chip_ram self.now addr }*/
+    {
+        match self.kind {
+            VrcCloneKind::M183 | VrcCloneKind::M252 | VrcCloneKind::M253 | VrcCloneKind::M525
+            | VrcCloneKind::M528 | VrcCloneKind::M542 | VrcCloneKind::M544 => false,
+            VrcCloneKind::M384 => addr < 0x7000,
+            _ => true,
+        }
+    }
+
+    /// Whether the chip takes a write to `addr`. 298's and 362's don't have the VRC4's $F003, and
+    /// 362's CHR registers aren't there with A2 high. UNPINNED: that this holds for all eight; the
+    /// page says it of $B004.
+    fn seen(&self, addr: u16) -> bool
+/*        ensures sem { result ≡ specs.vrcclone_seen self.now addr }*/
+    {
+        if addr < 0x8000 {
+            self.chip_ram(addr)
+        } else {
+            match self.kind {
+                VrcCloneKind::M525 | VrcCloneKind::M528 => false,
+                VrcCloneKind::M298 => (addr & 0xF003) != 0xF003,
+                VrcCloneKind::M362 => {
+                    let tiles = addr >= 0xB000 && addr < 0xF000;
+                    (addr & 0xF003) != 0xF003 && !(tiles && (addr & 0x0004) != 0)
+                }
+                _ => true,
+            }
+        }
+    }
+
+    /// The address that the chip sees for a write to `addr`: its A0 and A1 are other lines of the
+    /// CPU's on most boards, and 266 crosses A13 and A14.
+    fn wired(&self, addr: u16) -> u16
+/*        ensures sem { result ≡ specs.vrcclone_wired self.now addr }*/
+    {
+        if addr < 0x8000 {
+            return addr;
+        }
+        let high = addr & 0xF000;
+        match self.kind {
+            VrcCloneKind::M298 => high | ((addr >> 1) & 0x0001) | ((addr & 0x0001) << 1),
+            VrcCloneKind::M308 | VrcCloneKind::M362 | VrcCloneKind::M398 | VrcCloneKind::M450
+            | VrcCloneKind::M542 | VrcCloneKind::M272 | VrcCloneKind::M527 | VrcCloneKind::M530
+            | VrcCloneKind::M222 => {
+                high | (addr & 0x0003)
+            }
+            VrcCloneKind::M544 => high | ((addr >> 10) & 0x0003),
+            VrcCloneKind::M266 => {
+                (addr & 0x9000) | ((addr & 0x2000) << 1) | ((addr & 0x4000) >> 1) | ((addr >> 2) & 0x0003)
+            }
+            _ => high | ((addr >> 2) & 0x0003),
+        }
+    }
+
+    /// 308: the interrupt's registers, at addresses that a VRC2 ignores.
+    fn write_308(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_308 self.old addr «data» }*/
+    {
+        match addr & 0xF003 {
+            0xF000 => {
+                self.regs[1] = 0;
+                self.count = 0;
+            }
+            0xF001 => self.regs[1] = 1,
+            0xF003 => self.regs[0] = data >> 4,
+            _ => {}
+        }
+    }
+
+    /// 272: the PAL, which hears every write to ROM by A14, A3 and A2.
+    fn write_272(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_272 self.old addr «data» }*/
+    {
+        match addr & 0xC00C {
+            0x8004 => self.regs[0] = data & 0x03,
+            0x800C => self.count = (self.count & 0x017F) + 0x0200,
+            0xC004 => self.count = self.count & 0x017F,
+            0xC008 => self.regs[1] = 1,
+            0xC00C => {
+                self.regs[1] = 0;
+                self.count = self.count & 0x0100;
+            }
+            _ => {}
+        }
+    }
+
+    /// 273 and 524: a counter of the 7400 or the 4000 series at $F000, where a VRC2 has nothing.
+    fn write_counter(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_counter self.old addr «data» }*/
+    {
+        match self.kind {
+            VrcCloneKind::M273 => {
+                match addr & 0xF00C {
+                    0xF000 => self.regs[0] = data,
+                    0xF008 => {
+                        self.regs[1] = data & 0x01;
+                        if (data & 0x01) == 0 {
+                            self.count = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            VrcCloneKind::M524 => {
+                match addr & 0xF00C {
+                    0xF008 => self.regs[1] = 1,
+                    0xF00C => {
+                        self.regs[1] = 0;
+                        self.count = 0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 384, 447, 448 and 450: outer banks among the addresses of the RAM. 447 and 448 take the
+    /// address, not the byte, and only while the VRC4 has its RAM on.
+    fn write_outer(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_outer self.old addr «data» }*/
+    {
+        let ram = addr >= 0x6000 && addr < 0x8000 && self.vrc.prg_ram_enable;
+        match self.kind {
+            VrcCloneKind::M384 => if (addr & 0xF800) == 0x6800 && !self.has(0, 0x08) { self.regs[0] = data; },
+            VrcCloneKind::M447 => if ram && !self.has(0, 0x01) { self.regs[0] = (addr & 0x0007) as u8; },
+            VrcCloneKind::M448 => {
+                if ram {
+                    self.regs[0] = (addr & 0x000F) as u8;
+                } else if addr >= 0x8000 {
+                    self.regs[1] = data;
+                }
+            }
+            VrcCloneKind::M450 => if (addr & 0xF000) == 0x6000 { self.regs[0] = data; },
+            _ => {}
+        }
+    }
+
+    fn write_525(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_525 self.old addr «data» }*/
+    {
+        match addr & 0xF000 {
+            0x8000 => self.regs[0] = data,
+            0x9000 => self.regs[1] = data,
+            0xB000 => self.regs[8 + ((addr & 0x0007) as usize)] = data,
+            _ => {}
+        }
+    }
+
+    /// 528: the address picks the FME-7's register, and its A14 the game.
+    fn write_528(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_528 self.old addr «data» }*/
+    {
+        let half = addr & 0xE000;
+        if half != 0xA000 && half != 0xC000 {
+            return;
+        }
+        let index = (addr & 0x000F) as usize;
+        if index < 13 {
+            self.regs[index] = data;
+        } else if index == 13 {
+            self.vrc.write_irq_reg(2, data);
+        } else if index == 14 {
+            self.vrc.write_irq_reg(3, data);
+        } else {
+            self.vrc.irq_latch = data;
+        }
+        self.regs[13] = ((addr >> 14) & 0x0001) as u8;
+    }
+
+    /// 544: the addresses for which a VRC4 turns on its external select.
+    fn write_544(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_544 self.old addr «data» }*/
+    {
+        if (addr & 0xFC00) == 0x9C00 {
+            if (addr & 0x0004) == 0 {
+                self.regs[1] = data;
+            } else {
+                self.regs[4 + ((addr & 0x0003) as usize)] = data;
+            }
+        }
+    }
+
+    /// 222's two 74161, whose upper one brings the interrupt as it becomes 15 and holds the
+    /// prescaler, a 4020, at 0 until a write to $F001. `count` after the upper one goes from
+    /// `before` to `after`, both as the top bits of the counter's byte.
+    fn count_222(&self, before: u8, after: u8) -> u16
+/*        ensures sem { result ≡ specs.vrcclone_count_222 self.now «before» «after» }*/
+    {
+        if after >= 0xF0 && before < 0xF0 { 0x0200 } else { self.count & 0x007F }
+    }
+
+    /// 222: $F000 and $F002 give A1 to a flip-flop that lets the counter load or count, $F001 takes
+    /// the interrupt back and, while it loads, is the counters' clock.
+    /// UNPINNED: that the change to loading neither loads nor counts, though the counters may see
+    /// an edge of their clock just then.
+    fn write_222(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_222 self.old addr «data» }*/
+    {
+        if (addr & 0xF000) == 0xF000 {
+            if (addr & 0x0001) == 0 {
+                self.regs[1] = ((addr >> 1) & 0x0001) as u8;
+            } else if self.byte(1) == 0 {
+                self.count = self.count_222(self.byte(0), data);
+                self.regs[0] = data;
+            } else {
+                self.count = self.count & 0x007F;
+            }
+        }
+    }
+
+    /// What a board keeps for itself of a write, whether or not its chip takes it too.
+    fn write_beside(&mut self, addr: u16, data: u8)
+/*        ensures sem { self.new ≡ specs.vrcclone_write_beside self.old addr «data» }*/
+    {
+        match self.kind {
+            VrcCloneKind::M183 => if addr >= 0x6000 && addr < 0x8000 { self.regs[0] = (addr & 0x000F) as u8; },
+            VrcCloneKind::M266 => {
+                match addr & 0xF80C {
+                    0x900C => self.regs[0] = data & 0x0C,
+                    0x980C => self.regs[1] = data & 0x0F,
+                    _ => {}
+                }
+            }
+            // The acknowledge register: the counter goes on or stays off.
+            VrcCloneKind::M298 | VrcCloneKind::M362 => {
+                if (addr & 0xF003) == 0xF003 { self.vrc.irq_pending = false; }
+            }
+            VrcCloneKind::M308 => self.write_308(addr, data),
+            VrcCloneKind::M222 => self.write_222(addr, data),
+            VrcCloneKind::M272 => self.write_272(addr, data),
+            VrcCloneKind::M273 | VrcCloneKind::M524 => self.write_counter(addr, data),
+            VrcCloneKind::M384 | VrcCloneKind::M447 | VrcCloneKind::M448 | VrcCloneKind::M450 => {
+                self.write_outer(addr, data);
+            }
+            VrcCloneKind::M398 => if addr >= 0x8000 { self.regs[0] = (addr & 0x00C0) as u8; },
+            VrcCloneKind::M525 => self.write_525(addr, data),
+            VrcCloneKind::M528 => self.write_528(addr, data),
+            VrcCloneKind::M542 => {
+                match addr & 0xF800 {
+                    0xD800 => self.regs[0] = 1,
+                    0xE800 => self.regs[0] = 0,
+                    _ => {}
+                }
+            }
+            VrcCloneKind::M544 => self.write_544(addr, data),
+            _ => {}
+        }
+    }
+
+    /// Whether there is a serial EEPROM, whose bytes and state are in the cartridge's `vram`.
+    pub fn saves(&self) -> bool
+/*        ensures sem { result ≡ specs.vrcclone_saves self.now }*/
+    {
+        match self.kind { VrcCloneKind::M529 => self.byte(15) != 0, _ => false }
+    }
+
+    /// 529: a write at $8800 and wherever else A15 and A11 are high drives the EEPROM's lines.
+    pub fn cpu_write_vram(&self, vram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem { vram.new ≡ specs.vrcclone_cpu_write_vram self.now vram.old addr «data» }*/
+    {
+        if (addr & 0x8800) == 0x8800 && self.saves() {
+            microwire_drive(vram, true, (data & 0x04) != 0, (data & 0x02) != 0, (data & 0x01) != 0);
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.vrcclone_cpu_write_board self.old prg_ram.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.vrcclone_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        let seen = self.seen(addr);
+        let at = self.wired(addr);
+        if addr >= 0x6000 && addr < 0x8000 && self.own_ram() {
+            write_prg_ram(prg_ram, addr, data);
+        }
+        self.write_beside(addr, data);
+        if seen {
+            self.vrc.cpu_write(prg_ram, at, data);
+        }
+    }
+
+    /// 308: low while the high counter is 0 and the low one below 2,048. 273: the ripple output of
+    /// two 74'191, low while they count, hold 255 and find their clock low. 524: bit 10 of the
+    /// counter, so that the interrupt goes away by itself after another 1,024 cycles.
+    pub fn irq(&self) -> bool
+/*        ensures sem { result ≡ specs.vrcclone_irq self.now }*/
+    {
+        match self.kind {
+            VrcCloneKind::M308 => self.byte(1) != 0 && self.byte(0) == 0 && self.count < 0x0800,
+            VrcCloneKind::M222 | VrcCloneKind::M272 => (self.count & 0x0200) != 0,
+            VrcCloneKind::M273 => self.byte(1) != 0 && self.byte(0) == 0xFF && self.count < 0x0080,
+            VrcCloneKind::M524 => (self.count & 0x0400) != 0,
+            _ => self.vrc.irq(),
+        }
+    }
+
+    /// 222: the lower 74161 steps when bit 6 of the prescaler rises, so after 64 cycles and then
+    /// every 128, and the upper one when the lower becomes 15: $0D, $0E, $1F, $10.
+    fn clock_222(&mut self)
+/*        ensures sem { self.new ≡ specs.vrcclone_clock_222 self.old }*/
+    {
+        if (self.count & 0x0200) == 0 {
+            self.count = self.count.wrapping_add(1) & 0x007F;
+            if self.count == 0x0040 && self.byte(1) != 0 {
+                let before = self.byte(0);
+                let low = before.wrapping_add(1) & 0x0F;
+                let high = if low == 0x0F { before.wrapping_add(0x10) & 0xF0 } else { before & 0xF0 };
+                self.count = self.count_222(before, high);
+                self.regs[0] = high + low;
+            }
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+/*        ensures sem { self.new ≡ specs.vrcclone_cpu_clock self.old }*/
+    {
+        match self.kind {
+            VrcCloneKind::M308 => {
+                if self.byte(1) != 0 {
+                    self.count = self.count.wrapping_add(1) & 0x0FFF;
+                    if self.count == 0x0800 {
+                        self.regs[0] = self.byte(0).wrapping_sub(1) & 0x0F;
+                    }
+                }
+            }
+            VrcCloneKind::M222 => self.clock_222(),
+            // The counter's clock is the prescaler's highest bit.
+            VrcCloneKind::M273 => {
+                if self.byte(1) != 0 {
+                    self.count = self.count.wrapping_add(1) & 0x00FF;
+                    if self.count == 0x0080 {
+                        self.regs[0] = self.byte(0).wrapping_add(1);
+                    }
+                }
+            }
+            VrcCloneKind::M524 => {
+                if self.byte(1) != 0 {
+                    self.count = self.count.wrapping_add(1) & 0x07FF;
+                }
+            }
+            _ => self.vrc.cpu_clock(),
+        }
+    }
+
+    /// 272's `count` after an address: each fall of A13 counts, and the 86th, two lines of the
+    /// picture, clears the counter and turns the interrupt on.
+    fn count_272(&self, addr: u16) -> u16
+/*        ensures sem { result ≡ specs.vrcclone_count_272 self.now addr }*/
+    {
+        let steps = self.count & 0x007F;
+        let high = (addr & 0x2000) >> 5;
+        let line = self.count & 0x0200;
+        if (self.count & 0x0100) != 0 && high == 0 && self.byte(1) != 0 {
+            if steps == 85 { 0x0200 } else { line + steps + 1 }
+        } else {
+            line + high + steps
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+/*        ensures sem { self.new ≡ specs.vrcclone_ppu_addr self.old addr }*/
+    {
+        match self.kind {
+            VrcCloneKind::M272 => self.count = self.count_272(addr),
+            _ => {}
+        }
+        self.place = ((addr >> 10) & 0x07) as u8;
+    }
+}

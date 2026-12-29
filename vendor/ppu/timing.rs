@@ -1,0 +1,246 @@
+//! Per-region frame geometry, dot advancement, and scrolling address helpers.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_frame_timing
+//! - https://www.nesdev.org/wiki/PPU_scrolling
+//#![dialect(Rust)]
+
+use cart::Region;
+
+use super::{Ppu, Video};
+
+/// All per-region timing constants live in `region_timing` below so PAL and
+/// Dendy can be refined without scattering literals through the PPU.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionTiming {
+    pub dots_per_line: u16,
+    pub visible_lines: u16,
+    pub post_render_line: u16,
+    pub vblank_start_line: u16,
+    pub vblank_end_line: u16,
+    pub pre_render_line: u16,
+    pub lines_per_frame: u16,
+    pub odd_frame_skip: bool,
+    pub vblank_suppress_enabled: bool,
+    /// True only on PAL (2C07): forced OAM refresh runs on scanlines 265..=310
+    /// regardless of rendering bits, and OAM writes are locked out.
+    /// https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+    /// https://www.nesdev.org/wiki/Cycle_reference_chart
+    pub forced_oam_refresh: bool,
+/*    ghost dots_ok: { dots_per_line ≡ 341 },*/
+/*    ghost lines_ok: { lines_per_frame ≤ 312 },*/
+/*    ghost visible_ok: { visible_lines ≡ 240 },*/
+}
+
+/// Returns the frame timing parameters for `region`. Only NTSC is fully
+/// verified on this pass; PAL and Dendy values are UNPINNED placeholders
+/// matching the NESdev wiki clock tables.
+pub fn region_timing(region: Region) -> RegionTiming
+/*    ensures {
+        (result.dots_per_line ≡ 341)
+        × (result.lines_per_frame ≡ specs.lines_for region)
+        × (result.visible_lines ≡ 240)
+        × (result.vblank_start_line ≡ (specs.region_timing region).vblank_start_line)
+        × (result.pre_render_line + 1 ≡ result.lines_per_frame)
+    }*/
+/*    ensures sem { result ≡ specs.region_timing region }*/
+{
+    match region {
+        Region::Ntsc => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 241,
+            vblank_end_line: 260,
+            pre_render_line: 261,
+            lines_per_frame: 262,
+            odd_frame_skip: true,
+            vblank_suppress_enabled: true,
+            forced_oam_refresh: false,
+        },
+        // UNPINNED: PAL timing from https://www.nesdev.org/wiki/PPU_frame_timing
+        // VBL/NMI suppression occurs on PAL (https://www.nesdev.org/wiki/PPU_registers#Vblank_flag);
+        // exact 3-dot window width is UNPINNED ("Only the NTSC PPU is covered, though most probably
+        // applies to the PAL PPU").
+        Region::Pal => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 241,
+            vblank_end_line: 310,
+            pre_render_line: 311,
+            lines_per_frame: 312,
+            odd_frame_skip: false,
+            vblank_suppress_enabled: true,
+            forced_oam_refresh: true,
+        },
+        // Dendy (UA6538) timing from https://www.nesdev.org/wiki/Cycle_reference_chart
+        // and https://www.nesdev.org/wiki/PPU_frame_timing: 240 visible lines, 51 post-render
+        // lines (240..=290), 20 vblank lines (291..=310), 1 pre-render line (311); 312 total.
+        // VBL/NMI suppression occurs on Dendy (https://www.nesdev.org/wiki/PPU_registers#Vblank_flag);
+        // exact 3-dot window width is UNPINNED (measured only on NTSC).
+        Region::Dendy => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 291,
+            vblank_end_line: 310,
+            pre_render_line: 311,
+            lines_per_frame: 312,
+            odd_frame_skip: false,
+            vblank_suppress_enabled: true,
+            forced_oam_refresh: false,
+        },
+    }
+}
+
+/// Increments coarse X in `v`, flipping horizontal nametable bit 10 on wrap.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#Coarse_X_increment
+pub fn increment_x(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.increment_x ppu.old }*/
+{
+    if (ppu.v & 0x001F) == 31 {
+        ppu.v &= !0x001F;
+        ppu.v ^= 0x0400;
+    } else {
+        ppu.v = ppu.v.wrapping_add(1) & 0x7FFF;
+    }
+}
+
+/// Increments fine Y (and coarse Y on overflow) in `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#Y_increment
+pub fn increment_y(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.increment_y ppu.old }*/
+{
+    if (ppu.v & 0x7000) != 0x7000 {
+        ppu.v = ppu.v.wrapping_add(0x1000) & 0x7FFF;
+    } else {
+        ppu.v &= !0x7000;
+        let mut y = (ppu.v & 0x03E0) >> 5;
+        if y == 29 {
+            y = 0;
+            ppu.v ^= 0x0800;
+        } else if y == 31 {
+            y = 0;
+        } else {
+            y = y.wrapping_add(1);
+        }
+        ppu.v = (ppu.v & !0x03E0) | (y << 5);
+    }
+}
+
+/// Copies horizontal scroll bits (coarse X and horizontal nametable) from `t` to `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+pub fn copy_horizontal(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.copy_horizontal ppu.old }*/
+{
+    ppu.v = (ppu.v & !0x041F) | (ppu.t & 0x041F);
+}
+
+/// Copies vertical scroll bits (fine Y, coarse Y, vertical nametable) from `t` to `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline
+pub fn copy_vertical(ppu: &mut Ppu)
+/*    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }*/
+/*    ensures sem { ppu.new ≡ specs.copy_vertical ppu.old }*/
+{
+    ppu.v = (ppu.v & !0x7BE0) | (ppu.t & 0x7BE0);
+}
+
+/// Whether the PPU renders in the dot that comes next: it is switched on, on the pre-render line, a
+/// visible line, or in dot 0 of the line after them, which is the last to put out an address
+/// (`Ppu::tick_blank`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn is_rendering(ppu: &Ppu) -> bool
+/*    ensures sem { result ≡ specs.ppu_is_rendering ppu.now }*/
+{
+    let t = region_timing(ppu.region);
+    let last = ppu.scanline == t.post_render_line && ppu.dot == 0;
+    (ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line || last) && ppu.rendering_enabled()
+}
+
+/// Advances `(scanline, dot)` after running the current dot. Handles the NTSC
+/// odd-frame skip from (pre_render_line, dots_per_line - 2) straight to (0, 0)
+/// when rendering is enabled as that dot ends: a write to `$2001` counts if M2 falls in the dot or
+/// before it. Measured on the 2C02's netlist (docs/semantics-ppu.md) and pinned by
+/// `ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes`.
+///
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+/// https://www.nesdev.org/wiki/Visual_2C02
+pub fn advance_dot(ppu: &mut Ppu, t: &RegionTiming, video: &mut Video)
+/*    requires { t.now.lines_per_frame ≡ specs.lines_for ppu.old.region }*/
+/*    requires { t.now.pre_render_line + 1 ≡ t.now.lines_per_frame }*/
+/*    ensures keeps_region { ppu.new.region ≡ ppu.old.region }*/
+/*    ensures keeps_vblanks { ppu.new.vblanks ≡ ppu.old.vblanks }*/
+/*    ensures step {
+        (ppu.new.scanline * 341 + ppu.new.dot ≡ ppu.old.scanline * 341 + ppu.old.dot + 1)
+        ⊎ ((ppu.old.scanline + 1 ≡ specs.lines_for ppu.old.region) × (ppu.old.dot ≡ 340) × (ppu.new.scanline ≡ 0) × (ppu.new.dot ≡ 0))
+        ⊎ ((ppu.old.scanline + 1 ≡ specs.lines_for ppu.old.region) × (ppu.old.dot ≡ 339) × (ppu.new.scanline ≡ 0) × (ppu.new.dot ≡ 0))
+    }*/
+/*    ensures sem_ppu { ppu.new ≡ specs.advance_dot_ppu ppu.old t.now }*/
+/*    ensures sem_video { video.new ≡ specs.advance_dot_video ppu.old t.now video.old }*/
+{
+    // Pinned both ways by hardware tests: 340 (dots_per_line - 1) fails 12 HW
+    // tests, and 338 (dots_per_line - 3, run unproved) fails 4 HW tests:
+    // `ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes`, `10-even_odd_timing.nes`,
+    // `vbl_nmi_timing/1.frame_basics.nes`, and `3.even_odd_frames.nes`
+    // (docs/pinning.md).
+    let skip_last_dot = t.odd_frame_skip
+        && ppu.odd_frame
+        && ppu.scanline == t.pre_render_line
+        && ppu.dot == t.dots_per_line - 2
+        && ppu.rendering_active
+        && ppu.skips_dot;
+
+    if skip_last_dot {
+        finish_frame(ppu, video);
+        return;
+    }
+
+    let next_dot = ppu.dot.wrapping_add(1);
+    if next_dot >= t.dots_per_line {
+        let next_line = ppu.scanline.wrapping_add(1);
+        if next_line >= t.lines_per_frame {
+            finish_frame(ppu, video);
+        } else {
+            ppu.dot = 0;
+            ppu.scanline = next_line;
+        }
+    } else {
+        ppu.dot = next_dot;
+    }
+}
+
+pub(crate) fn finish_frame(ppu: &mut Ppu, video: &mut Video)
+/*    ensures { (ppu.new.region ≡ ppu.old.region) × (ppu.new.vblanks ≡ ppu.old.vblanks) × (ppu.new.scanline ≡ 0) × (ppu.new.dot ≡ 0) }*/
+/*    ensures sem_ppu { ppu.new ≡ specs.finish_frame_ppu ppu.old }*/
+/*    ensures sem_video { video.new ≡ specs.finish_frame_video video.old }*/
+{
+    ppu.scanline = 0;
+    ppu.dot = 0;
+    ppu.frame = ppu.frame.wrapping_add(1);
+    video.frames = video.frames.wrapping_add(1);
+    ppu.odd_frame = !ppu.odd_frame;
+}

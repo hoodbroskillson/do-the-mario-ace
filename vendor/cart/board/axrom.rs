@@ -1,0 +1,81 @@
+//! AxROM (iNES mapper 7): 32 KiB switchable PRG bank at $8000-$FFFF and
+//! mapper-controlled single-screen nametable mirroring.
+//!
+//! - https://www.nesdev.org/wiki/AxROM
+//! - https://www.nesdev.org/wiki/NES_2.0_submappers
+//#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, read_prg_ram, write_prg_ram};
+
+const BANK_SIZE: usize = 32768;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Axrom {
+    /// Bits 2..0 select the 32 KiB PRG bank.
+    pub prg_bank: u8,
+    /// Bit 4 selects the 1 KiB nametable page (false = lower, true = upper).
+    pub nametable_high: bool,
+    /// When true, writes to $8000-$FFFF are bitwise-ANDed with the PRG byte at
+    /// that address (bus conflict).
+    pub bus_conflicts: bool,
+/*    ghost prg_bank_ok: { prg_bank ≤ 7 },*/
+}
+
+impl Axrom {
+    /// Per NES 2.0 submappers, submapper 0 defaults to no bus conflicts for
+    /// mapper 7 (AOROM disables PRG /CE during writes); submapper 1 disables
+    /// them explicitly; submapper 2 enables AND-type bus conflicts.
+    /// UNPINNED: submapper 0 default not yet verified against test ROMs.
+    pub fn new(submapper: u8) -> Axrom
+/*        ensures sem { result ≡ specs.axrom_new submapper }*/
+    {
+        let bus_conflicts = submapper == 2;
+        Axrom { prg_bank: 0, nametable_high: false, bus_conflicts }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+/*        ensures sem { result ≡ specs.axrom_arrangement self.now }*/
+    {
+        if self.nametable_high {
+            Arrangement::SingleUpper
+        } else {
+            Arrangement::SingleLower
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+/*        ensures sem { result ≡ specs.axrom_cpu_read self.now prg.now prg_ram.now addr }*/
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                Some(prg[bank_offset(prg.len(), BANK_SIZE, self.prg_bank as usize, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+/*        ensures sem_board { self.new ≡ specs.axrom_cpu_write_board self.old prg.now prg_ram.old addr «data» }*/
+/*        ensures sem_ram { prg_ram.new ≡ specs.axrom_cpu_write_ram self.old prg_ram.old addr «data» }*/
+    {
+        if addr >= 0x8000 {
+            let value = if self.bus_conflicts {
+                match self.cpu_read(prg, prg_ram, addr) {
+                    Some(rom_byte) => data & rom_byte,
+                    None => data,
+                }
+            } else {
+                data
+            };
+            self.prg_bank = value & 0x07;
+            self.nametable_high = (value & 0x10) != 0;
+        } else if addr >= 0x6000 {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+}

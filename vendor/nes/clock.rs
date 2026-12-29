@@ -1,0 +1,266 @@
+//! The master clock and how each region divides it.
+//!
+//! Every constant here is a hardware claim. Change one only with the test
+//! that pins it, and name that test beside it.
+//#![dialect(Rust)]
+
+use cart::Region;
+use ppu::Moment;
+
+/// How one region's console divides its crystal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timing {
+    /// Master clocks per CPU cycle: 12 (NTSC), 16 (PAL), 15 (Dendy).
+    pub cpu_div: u64,
+    /// Master clocks per PPU dot: 4 (NTSC), 5 (PAL and Dendy).
+    pub ppu_div: u64,
+    /// Master clocks from the start of a CPU cycle to the moment of a read or a write.
+    /// A signal takes time from chip to chip: what the CPU takes at the end of its cycle left
+    /// the PPU some master clocks earlier, and what it sends arrives some later. On an NTSC
+    /// console the way there and back comes to 3, about 140 ns. The instants below are the
+    /// PPU's moments on the CPU's clock with that way taken into account, so that a dot is on
+    /// the right side of every access in all four positions that the console's dividers can
+    /// take (docs/pinning.md, "The CPU's cycle among the dots").
+    /// - `read_at`: every read but those of the status register in a blank line and of `$2004`,
+    ///   which come at `flag_at` and right after it (`read_moment` in `lib.rt`). NTSC: UNPINNED
+    ///   between 3 and 5. PAL and Dendy: UNPINNED.
+    /// - `write_at`: a write that acts when M2 falls. A write to the registers that follow
+    ///   the bus comes at M2's rise, 2 before `byte_at`, and one to the cartridge at `lines_at`
+    ///   (`access_at` in `lib.rt`). The PPU is told how many more of its dots begin before M2 falls
+    ///   (`moment`), so this instant only orders the access among the dots.
+    ///   https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+    ///   https://www.nesdev.org/wiki/CPU_pinout
+    pub read_at: u64,
+    pub write_at: u64,
+    /// Master clocks from the start of a CPU cycle to the moment a byte that the CPU writes to
+    /// `$2001` reaches the picture. In the registers that follow the bus (`$2000` to `$2003`,
+    /// `$2005`, `$2006`) M2's rise counts 2 master clocks before it, and the byte 1 before it
+    /// (`moment`). NTSC: `nmi_sync/demo_ntsc.nes` shows its line's edge at 80 and 81 in all four
+    /// positions of the clocks with 5 and with no other value. PAL: see `flag_at`. Dendy: UNPINNED.
+    /// https://www.nesdev.org/wiki/Consistent_frame_synchronization
+    pub byte_at: u64,
+    /// Master clocks from the start of a CPU cycle to the moment whose NMI and IRQ levels the
+    /// CPU sees at the end of it. "The NMI input is connected to an edge detector" that "polls
+    /// the status of the NMI line during φ2 of each CPU cycle"; the PPU's output takes a few
+    /// master clocks to reach it, so a dot that begins later than this is seen a cycle later.
+    /// The end of the vertical blank is seen one master clock sooner than its start
+    /// (`lines_moment` in `lib.rt`), unless the CPU itself ended it by a read.
+    /// NTSC: blargg's `vbl_nmi_timing` and `ppu_vbl_nmi` give the results that their author
+    /// lists for each position of a console's clocks with 7 and with no other value.
+    /// PAL and Dendy: UNPINNED.
+    /// https://www.nesdev.org/wiki/CPU_interrupts
+    /// https://forums.nesdev.org/viewtopic.php?p=58523#p58523
+    pub lines_at: u64,
+    /// Master clocks from the start of a CPU cycle to the moment at which a read of `$2002`
+    /// freezes the vertical blank flag, as M2 rises.
+    /// NTSC: AccuracyCoin's tests of both ends of the vertical blank pass in all four positions
+    /// with 2 and with no other value.
+    /// PAL: `nmi_sync/demo_pal.nes` waits for the flag and then writes to `$2001` at a set time.
+    /// Its author, who ran it on a console, shows where the line that it draws can begin after a
+    /// reset: in column 82, 83 or 84. The 16 places that the flag can have in a CPU cycle give
+    /// those three and no other if `byte_at` is 13 or 14 more than `flag_at`; NTSC's 3 would put
+    /// it two dots further left. What part of the 14 each of the two has is UNPINNED: the PAL
+    /// PPU may as well raise the flag earlier, or show its pixels later, than the NTSC one.
+    /// Dendy: UNPINNED.
+    /// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+    /// https://github.com/christopherpow/nes-test-roms/tree/master/nmi_sync
+    pub flag_at: u64,
+    /// The crystal's frequency in Hz, as a fraction: time is counted, never
+    /// measured, so a run's length is `master * hz_den / hz_num` seconds.
+    pub hz_num: u64,
+    pub hz_den: u64,
+/*    ghost cpu_div_ok: { 12 ≤ cpu_div × cpu_div ≤ 16 },*/
+/*    ghost ppu_div_ok: { 4 ≤ ppu_div × ppu_div ≤ 5 },*/
+/*    ghost read_at_ok: { read_at ≤ cpu_div },*/
+/*    ghost write_at_ok: { write_at ≤ cpu_div },*/
+/*    ghost byte_at_ok: { 3 ≤ byte_at × byte_at ≤ cpu_div },*/
+/*    ghost lines_at_ok: { lines_at ≤ cpu_div },*/
+/*    ghost flag_at_ok: { flag_at < cpu_div },*/
+}
+
+pub fn timing(region: Region) -> Timing
+/*    ensures sem { result ≡ specs.timing_spec region }*/
+/*    ensures {
+        (result.cpu_div ≡ specs.cpu_div region)
+        × (result.ppu_div ≡ specs.ppu_div region)
+        × (12 ≤ result.cpu_div)
+        × (result.cpu_div ≤ 16)
+        × (4 ≤ result.ppu_div)
+        × (result.ppu_div ≤ 5)
+        × (result.read_at ≤ result.cpu_div)
+        × (result.write_at ≤ result.cpu_div)
+        × (result.byte_at ≤ result.cpu_div)
+        × (result.lines_at ≤ result.cpu_div)
+        × (result.flag_at < result.cpu_div)
+    }*/
+{
+    match region {
+        // 21.477272... MHz = 236.25 MHz / 11
+        Region::Ntsc => Timing {
+            cpu_div: 12, ppu_div: 4, read_at: 5, write_at: 7, byte_at: 5, lines_at: 7,
+            flag_at: 2, hz_num: 236_250_000, hz_den: 11,
+        },
+        // 26.6017125 MHz (RP2A07 /16, 19/32 M2 duty cycle; RP2C07 /5 -> 3.2 dots/cycle)
+        // https://www.nesdev.org/wiki/Clock_rate
+        // https://www.nesdev.org/wiki/CPU_pinout
+        Region::Pal => Timing {
+            cpu_div: 16, ppu_div: 5, read_at: 7, write_at: 15, byte_at: 15, lines_at: 15,
+            flag_at: 1, hz_num: 212_813_700, hz_den: 8,
+        },
+        Region::Dendy => Timing {
+            cpu_div: 15, ppu_div: 5, read_at: 6, write_at: 8, byte_at: 6, lines_at: 9,
+            flag_at: 2, hz_num: 212_813_700, hz_den: 8,
+        },
+    }
+}
+
+/// The console's clock divider state.
+///
+/// `ppu_wait` is a relative countdown: master clocks from the start of the
+/// current CPU cycle until the PPU's next dot completes. It stays bounded
+/// (1..=`2 * ppu_div - 1`) and is the only clock field that feeds back into
+/// `cycle`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Clock {
+    /// Master clocks from the start of the current CPU cycle until the next
+    /// PPU dot completes.
+    pub ppu_wait: u64,
+}
+
+impl Clock {
+    /// `alignment` is the phase between the two dividers at power-on, which
+    /// real consoles pick at random: 0 to `ppu_div - 1`.
+    pub fn power_on(timing: Timing, alignment: u8) -> Clock
+/*        ensures sem { result ≡ specs.clock_power_on timing alignment }*/
+/*        ensures {
+            (timing.ppu_div ≤ result.ppu_wait)
+            × (result.ppu_wait ≤ timing.ppu_div * 2 - 1)
+        }*/
+    {
+        Clock {
+            ppu_wait: timing.ppu_div + alignment as u64 % timing.ppu_div,
+        }
+    }
+}
+
+/// Whether the PPU has a row of OAM open `at` half master clocks into the CPU's cycle, when the next
+/// dot begins `wait` master clocks into it. A dot charges OAM's bit lines in its first half and
+/// opens a row in its second. The chip's dot begins half a master clock before the one here.
+/// https://www.nesdev.org/wiki/Errata#Video
+fn row_open(timing: Timing, wait: u64, at: u64) -> bool
+/*    requires { at ≤ timing.cpu_div * 2 + 2 }*/
+/*    ensures sem { result ≡ specs.row_open timing wait at }*/
+{
+    let since = (at + 1 + timing.ppu_div * 8).saturating_sub(wait).saturating_sub(wait);
+    since % (timing.ppu_div * 2) >= timing.ppu_div
+}
+
+/// How many of the moments `first`, `first + step`, … come by `until`, counted up to two. The CPU's
+/// accesses fall late enough in its cycle that no more than two are left on any console.
+fn count_by(first: u64, until: u64, step: u64) -> u8
+/*    requires { 0 < step }*/
+/*    ensures small { result ≤ 2 }*/
+/*    ensures sem { result ≡ specs.count_by first until step }*/
+{
+    if first > until {
+        0
+    } else if until - first < step {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether M2 falls in the second half of a dot, when a write to `$2001` that switches rendering finds
+/// a row of OAM open and turns the PPU to another. That is so in two of the four positions of an
+/// NTSC console's clocks: "On some alignments, this happens mid-access"
+/// (https://www.nesdev.org/wiki/Errata#Video). Read from the 2C02's netlist with the delays between
+/// the console's chips (docs/semantics-ppu.md).
+fn row_turns(timing: Timing, wait: u64) -> bool
+/*    ensures sem { result ≡ specs.row_turns timing wait }*/
+{
+    row_open(timing, wait, timing.cpu_div * 2 - SEND_DELAY * 2 - 1)
+}
+
+/// Master clocks from the end of the CPU's cycle back to the moment that counts as M2's fall for the
+/// PPU's clocked parts. M2 itself falls as the cycle ends; the dots here are numbered so that the
+/// PPU's side of the 3 master clocks between the chips (`Timing::read_at`) appears as 2 less on the
+/// CPU's clock. Of the values around it, only this one passes AccuracyCoin in all four positions of
+/// an NTSC console's clocks. UNPINNED on PAL and Dendy.
+/// https://github.com/100thCoin/AccuracyCoin
+pub const SEND_DELAY: u64 = 2;
+
+/// The same for the second write to `$2006`, whose copy of `t` to `v` misses a dot that `$2001`
+/// still makes. In one position of the clocks M2 falls 23 ns before a dot begins. In the chips'
+/// netlists, which have no delays, the copy still comes with that dot, and with 23 ns more for the
+/// end of the write it does not. `split_scroll_test_v2` shows what a console does. It finds the
+/// vertical blank flag's dot by reading `$2002` and then writes `$2006` at the end of a line. In 73
+/// of 90 resets its picture jittered at the first setting; "There appears to be another PPU alignment
+/// where the jitter+glitch occur at 3F,38 and glitch at 40,39", a dot apart. With 2 no position would
+/// differ, with 1 it is one of the four. UNPINNED on PAL and Dendy.
+/// https://forums.nesdev.org/viewtopic.php?p=231274#p231274
+/// https://forums.nesdev.org/viewtopic.php?p=231283#p231283
+pub const COPY_DELAY: u64 = 1;
+
+/// Where an access by the CPU falls among the PPU's dots, when the next one begins `wait` master
+/// clocks into the CPU's cycle. M2's fall counts `SEND_DELAY` master clocks before the cycle's end,
+/// and a dot reaches its middle `ppu_div / 2` master clocks after it began. M2 rises two and a half
+/// master clocks before `byte_at`, and by one before it the CPU's byte has replaced what was on the
+/// bus: the PPU is selected some 40 ns after M2 rises, and the CPU's byte comes about 80 ns later
+/// (https://www.nesdev.org/wiki/PPU_glitches, https://forums.nesdev.org/viewtopic.php?p=257086#p257086).
+/// A bit that the CPU raises slowly (`ppu::Ppu::slow_rise`) is there one master clock later still:
+/// late enough for the next position of the clocks to miss it, and not for the third.
+/// UNPINNED for the PAL console and the Dendy, whose chips have no published netlist.
+/// https://www.nesdev.org/wiki/CPU_pinout
+/// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+pub fn moment(timing: Timing, wait: u64) -> Moment
+/*    ensures sem { result ≡ specs.moment timing wait }*/
+{
+    Moment {
+        starts: count_by(wait, timing.cpu_div - SEND_DELAY, timing.ppu_div),
+        copies: count_by(wait, timing.cpu_div - COPY_DELAY, timing.ppu_div),
+        middles: count_by(wait, (timing.cpu_div * 2 - SEND_DELAY * 2 - timing.ppu_div) / 2, timing.ppu_div),
+        missed: count_by(wait, timing.lines_at, timing.ppu_div),
+        open_at_rise: row_open(timing, wait, timing.byte_at * 2 - 5),
+        open_at_value: row_open(timing, wait, timing.byte_at * 2 - 2),
+        open_at_high: row_open(timing, wait, timing.byte_at * 2),
+        row_turns: row_turns(timing, wait),
+        follows: wait < timing.lines_at,
+    }
+}
+
+/// PPU dots between the release of /RST and the first of the CPU's seven reset cycles. On a
+/// front loader "the PPU and CPU are reset at the exact same time", and from there the CPU
+/// takes about nine cycles to its first instruction, not seven: writes to the PPU's registers
+/// are ignored until about 29,658 cycles after it, which is 261 lines less nine cycles, and
+/// the vertical blank flag is set first about 27,384 cycles after it and then about 57,165
+/// (https://www.nesdev.org/wiki/PPU_power_up_state). In a switch-level simulation of the two
+/// chips released together the PPU is 25.4 to 27.6 dots in at the first opcode, by the phase
+/// of the dividers. On PAL the page's figure is "9 clocks less than 311 scanlines"; two of its
+/// cycles are 6.4 dots. UNPINNED for a Famicom, whose PPU does not wait for the CPU's /RST.
+pub const RELEASE_LEAD: u64 = 6;
+
+/// Whole PPU dots by which the PPU leads the CPU as the CPU's first cycle
+/// begins: `RELEASE_LEAD`, and `dot_offset` reduced modulo the number of dots that
+/// begin in one CPU cycle, rounded up (3 on NTSC and Dendy, 4 on PAL).
+///
+/// `alignment` only places the CPU within one dot (0 to `ppu_div - 1`
+/// master clocks). NTSC has 12 master clocks per CPU cycle and 4 per dot,
+/// so "PPU events can occur on one of three relative alignments with the
+/// CPU clock", and on top of that "the beginning of a CPU tick could be
+/// offset by 0-3 master clock ticks from the nearest following PPU tick"
+/// (https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment).
+/// The CPU's and PPU's dividers "start in random states" at power-on and
+/// reset (https://www.nesdev.org/wiki/Consistent_frame_synchronization),
+/// while /RST restarts the PPU's own divider and its scanline and dot
+/// counters (https://www.nesdev.org/wiki/PPU_pinout), so which of the three
+/// dots of a CPU cycle the PPU's first dot falls on is also left to chance.
+/// UNPINNED: the direction (the PPU leads) is a modelling choice that no
+/// source pins, and so is the PAL and Dendy reduction; no test checks them.
+pub fn lead_dots(timing: Timing, dot_offset: u8) -> u16
+/*    ensures sem { result ≡ specs.lead_dots timing dot_offset }*/
+/*    ensures small { result < 10 }*/
+{
+    let per_cycle = (timing.cpu_div + timing.ppu_div - 1) / timing.ppu_div;
+    (RELEASE_LEAD + dot_offset as u64 % per_cycle) as u16
+}

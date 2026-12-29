@@ -1,0 +1,1049 @@
+//! Native ratnes movie format (`.rnm`) parser and writer.
+//!
+//! Full specification: docs/movie-format.md
+//!
+//! Strict, line-oriented UTF-8 text format:
+//! - Line 1 must be `rnm 1`
+//! - Header keys (no unknown keys, no duplicate singleton keys)
+//! - Frame lines (`f ...` or `fraw ...`)
+//! - Optional cycle-stamped event lines (`e ...`) in non-decreasing cycle order
+//#![dialect(Rust)]
+
+use crate::{
+    base64, md5, parse_u32, parse_u64, sha256, split_lines, CycleEvent, ExpansionDevice,
+    ExtraHeader, Frame, Header, Movie, MovieError, PortDevice, PowerOn, PowerOnPalette, RamInit,
+    RawPortFrame, Region, Subtitle, A, B, CMD_POWER, CMD_RESET, DEFAULT_ANE_MAGIC,
+    DEFAULT_LXA_MAGIC, DEFAULT_UNEXPECTED_DMC_RELOAD, DOWN, LEFT, RIGHT, SELECT, START, UP,
+};
+
+const PAD_CHARS: [u8; 8] = [b'R', b'L', b'D', b'U', b'T', b'S', b'B', b'A'];
+const PAD_BITS: [u8; 8] = [RIGHT, LEFT, DOWN, UP, START, SELECT, B, A];
+
+/// Tracks which singleton header keys have appeared, to refuse duplicates and
+/// enforce required fields.
+struct Seen {
+    region: bool,
+    ram: bool,
+    alignment: bool,
+    ane_magic: bool,
+    lxa_magic: bool,
+    unexpected_dmc_reload: bool,
+    palette: bool,
+    port0: bool,
+    port1: bool,
+    port2: bool,
+    rom_sha256: bool,
+    rom_md5: bool,
+    rom_filename: bool,
+    fm2_version: bool,
+    emu_version: bool,
+    guid: bool,
+    rerecord_count: bool,
+    fourscore: bool,
+    microphone: bool,
+    fds: bool,
+    new_ppu: bool,
+    savestate: bool,
+    get_first: bool,
+    dot_offset: bool,
+}
+
+impl Seen {
+    fn new() -> Seen
+/*        ensures sem {
+            (result.region ≡ false) × (result.ram ≡ false) × (result.alignment ≡ false)
+            × (result.ane_magic ≡ false) × (result.lxa_magic ≡ false) × (result.unexpected_dmc_reload ≡ false) × (result.palette ≡ false)
+            × (result.port0 ≡ false) × (result.port1 ≡ false) × (result.port2 ≡ false)
+            × (result.rom_sha256 ≡ false) × (result.rom_md5 ≡ false) × (result.rom_filename ≡ false)
+            × (result.fm2_version ≡ false) × (result.emu_version ≡ false) × (result.guid ≡ false)
+            × (result.rerecord_count ≡ false) × (result.fourscore ≡ false) × (result.microphone ≡ false)
+            × (result.fds ≡ false) × (result.new_ppu ≡ false) × (result.savestate ≡ false)
+            × (result.get_first ≡ false) × (result.dot_offset ≡ false)
+        }*/
+    {
+        Seen {
+            region: false,
+            ram: false,
+            alignment: false,
+            ane_magic: false,
+            lxa_magic: false,
+            unexpected_dmc_reload: false,
+            palette: false,
+            port0: false,
+            port1: false,
+            port2: false,
+            rom_sha256: false,
+            rom_md5: false,
+            rom_filename: false,
+            fm2_version: false,
+            emu_version: false,
+            guid: false,
+            rerecord_count: false,
+            fourscore: false,
+            microphone: false,
+            fds: false,
+            new_ppu: false,
+            savestate: false,
+            get_first: false,
+            dot_offset: false,
+        }
+    }
+}
+
+/// Parses a native `.rnm` movie from raw bytes.
+pub fn parse(bytes: &[u8]) -> Result<Movie, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok m ↦ specs.decode_movie bytes.now ≡ Some m
+        | Err _ ↦ specs.decode_movie bytes.now ≡ None
+        ]
+    }*/
+{
+    if bytes.is_empty() {
+        return Err(MovieError::new("empty RNM file"));
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Err(MovieError::new("RNM file contains NUL byte"));
+        }
+        i += 1;
+    }
+    let text = match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return Err(MovieError::new("RNM file is not valid UTF-8")),
+    };
+
+    let lines = split_lines(text);
+    if lines.is_empty() {
+        return Err(MovieError::new("empty RNM file"));
+    }
+    if contains_byte(lines[0].as_bytes(), b'\r') {
+        return Err(MovieError::at(1, "unexpected carriage return inside line"));
+    }
+    if !crate::str_eq(lines[0], "rnm 1") {
+        return Err(MovieError::at(1, "first line must be 'rnm 1'"));
+    }
+
+    let mut movie = Movie::new();
+    let mut seen = Seen::new();
+    // 0 = header, 1 = frames, 2 = events
+    let mut section: u8 = 0;
+    let mut last_event_cycle: u64 = 0;
+    let mut have_event = false;
+
+    let mut idx = 1;
+    while idx < lines.len() {
+        let line_no = idx + 1;
+        let line = lines[idx];
+        if contains_byte(line.as_bytes(), b'\r') {
+            return Err(MovieError::at(line_no, "unexpected carriage return inside line"));
+        }
+        if line.is_empty() {
+            return Err(MovieError::at(line_no, "unexpected blank line in RNM file"));
+        }
+        let (key, rest) = split_first_space(line);
+        if crate::str_eq(key, "f") {
+            if section == 2 {
+                return Err(MovieError::at(line_no, "frame line found after cycle events started"));
+            }
+            if section == 0 {
+                check_required(&seen, line_no)?;
+                section = 1;
+            }
+            parse_frame_line(&mut movie, rest, line_no)?;
+        } else if crate::str_eq(key, "fraw") {
+            if section == 2 {
+                return Err(MovieError::at(line_no, "frame line found after cycle events started"));
+            }
+            if section == 0 {
+                check_required(&seen, line_no)?;
+                section = 1;
+            }
+            parse_fraw_line(&mut movie, rest, line_no)?;
+        } else if crate::str_eq(key, "e") {
+            if section == 0 {
+                check_required(&seen, line_no)?;
+            }
+            section = 2;
+            let event = parse_event_line(rest, line_no)?;
+            if have_event && event.cycle < last_event_cycle {
+                return Err(MovieError::at(line_no, "cycle events must be in non-decreasing cycle order"));
+            }
+            last_event_cycle = event.cycle;
+            have_event = true;
+            movie.events.push(event);
+        } else {
+            if section != 0 {
+                return Err(MovieError::at(line_no, &format!("unexpected line or header key '{}' after header", key)));
+            }
+            parse_header_line(&mut movie.header, &mut seen, key, rest, line_no)?;
+        }
+        idx += 1;
+    }
+
+    if section == 0 {
+        check_required(&seen, 0)?;
+    }
+
+    Ok(movie)
+}
+
+/// Serializes `movie` in the canonical `.rnm` version 1 text format.
+pub fn write(movie: &Movie) -> String
+/*    ensures sem { result ≡ specs.encode_movie movie.now }*/
+{
+    let mut out = String::new();
+    out.push_str("rnm 1\n");
+    write_header(&movie.header, &mut out);
+    let mut i = 0;
+    while i < movie.frames.len() {
+        let frame = movie.frames[i];
+        match movie.raw_ports_for(i) {
+            Some(raw) => {
+                let p0 = encode_b64_field(&raw.port0);
+                let p1 = encode_b64_field(&raw.port1);
+                let p2 = encode_b64_field(&raw.port2);
+                out.push_str(&format!("fraw {} {} {} {}\n", frame.command_bits(), p0, p1, p2));
+            }
+            None => {
+                let flags = format_flags(frame.reset, frame.power, frame.extra_commands);
+                let p0 = encode_port(movie.header.ports[0], frame.pads[0], movie.header.fourscore);
+                let p1 = encode_port(movie.header.ports[1], frame.pads[1], movie.header.fourscore);
+                out.push_str(&format!("f {} {} {}\n", flags, p0, p1));
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < movie.events.len() {
+        let ev = movie.events[i];
+        let flags = format_flags(ev.reset, ev.power, 0);
+        let p0 = format_pad(ev.pads[0]);
+        let p1 = format_pad(ev.pads[1]);
+        out.push_str(&format!("e {} {} {} {}\n", ev.cycle, flags, p0, p1));
+        i += 1;
+    }
+    out
+}
+
+fn write_header(h: &Header, out: &mut String)
+/*    ensures sem { out.new ≡ out.old ++ specs.encode_header h.now }*/
+{
+    if let Some(digest) = h.rom_sha256 {
+        out.push_str(&format!("rom-sha256 {}\n", sha256::to_hex(&digest)));
+    }
+    if let Some(digest) = h.rom_md5 {
+        out.push_str(&format!("rom-md5 {}\n", md5::to_hex(&digest)));
+    }
+    if let Some(ref name) = h.rom_filename {
+        out.push_str(&format!("rom-filename {}\n", name));
+    }
+    out.push_str(&format!("region {}\n", h.region.as_str()));
+    write_power_on(h.power_on, out);
+    out.push_str(&format!("port0 {}\n", format_port_device(h.ports[0])));
+    out.push_str(&format!("port1 {}\n", format_port_device(h.ports[1])));
+    out.push_str(&format!("port2 {}\n", format_expansion_device(h.expansion)));
+    out.push_str(&format!("fm2-version {}\n", h.version));
+    if let Some(ev) = h.emu_version {
+        out.push_str(&format!("emu-version {}\n", ev));
+    }
+    if let Some(ref guid) = h.guid {
+        out.push_str(&format!("guid {}\n", guid));
+    }
+    out.push_str(&format!("rerecord-count {}\n", h.rerecord_count));
+    if h.fourscore {
+        out.push_str("fourscore 1\n");
+    }
+    if h.microphone {
+        out.push_str("microphone 1\n");
+    }
+    if h.fds {
+        out.push_str("fds 1\n");
+    }
+    if h.new_ppu {
+        out.push_str("new-ppu 1\n");
+    }
+    if let Some(ref ss) = h.savestate {
+        out.push_str(&format!("savestate {}\n", ss));
+    }
+    let mut i = 0;
+    while i < h.comments.len() {
+        out.push_str(&format!("comment {}\n", h.comments[i]));
+        i += 1;
+    }
+    i = 0;
+    while i < h.subtitles.len() {
+        let sub = &h.subtitles[i];
+        out.push_str(&format!("subtitle {} {}\n", sub.frame, sub.text));
+        i += 1;
+    }
+    i = 0;
+    while i < h.extras.len() {
+        let ex = &h.extras[i];
+        if ex.value.is_empty() {
+            out.push_str(&format!("extra {}\n", ex.key));
+        } else {
+            out.push_str(&format!("extra {} {}\n", ex.key, ex.value));
+        }
+        i += 1;
+    }
+}
+
+fn write_power_on(po: PowerOn, out: &mut String)
+/*    ensures sem { out.new ≡ out.old ++ specs.encode_power_on po }*/
+{
+    match po.ram {
+        RamInit::Fill(value) => {
+            out.push_str("power-on.ram fill:");
+            crate::push_hex_byte(out, value);
+            out.push('\n');
+        }
+        RamInit::Stripes => out.push_str("power-on.ram stripes\n"),
+    }
+    out.push_str(&format!("power-on.alignment {}\n", po.alignment));
+    if po.ane_magic != DEFAULT_ANE_MAGIC {
+        out.push_str("power-on.ane-magic ");
+        crate::push_hex_byte(out, po.ane_magic);
+        out.push('\n');
+    }
+    if po.lxa_magic != DEFAULT_LXA_MAGIC {
+        out.push_str("power-on.lxa-magic ");
+        crate::push_hex_byte(out, po.lxa_magic);
+        out.push('\n');
+    }
+    if po.unexpected_dmc_reload != DEFAULT_UNEXPECTED_DMC_RELOAD {
+        out.push_str(&format!(
+            "power-on.unexpected-dmc-reload {}\n",
+            if po.unexpected_dmc_reload { 1 } else { 0 }
+        ));
+    }
+    match po.palette {
+        PowerOnPalette::Zero => {}
+        PowerOnPalette::BlarggNes => out.push_str("power-on.palette blargg-nes\n"),
+    }
+    if po.get_first {
+        out.push_str("power-on.get-first 1\n");
+    }
+    if po.dot_offset != 0 {
+        out.push_str(&format!("power-on.dot-offset {}\n", po.dot_offset));
+    }
+}
+
+fn check_required(seen: &Seen, line_no: usize) -> Result<(), MovieError>
+/*    ensures sem {
+        elim result [
+          Ok _ ↦ (seen.now.region && seen.now.ram && seen.now.alignment
+                  && seen.now.port0 && seen.now.port1 && seen.now.port2) ≡ true
+        | Err _ ↦ (seen.now.region && seen.now.ram && seen.now.alignment
+                   && seen.now.port0 && seen.now.port1 && seen.now.port2) ≡ false
+        ]
+    }*/
+{
+    if !seen.region {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'region'"));
+    }
+    if !seen.ram {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'power-on.ram'"));
+    }
+    if !seen.alignment {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'power-on.alignment'"));
+    }
+    if !seen.port0 {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'port0'"));
+    }
+    if !seen.port1 {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'port1'"));
+    }
+    if !seen.port2 {
+        return Err(MovieError::at(line_no, "missing required RNM header key 'port2'"));
+    }
+    Ok(())
+}
+
+fn parse_header_line(
+    h: &mut Header,
+    seen: &mut Seen,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), MovieError>
+/*    ensures sem {
+        let s_old = specs.mk_rnm_seen
+            seen.old.region seen.old.ram seen.old.alignment seen.old.ane_magic seen.old.lxa_magic seen.old.unexpected_dmc_reload seen.old.palette
+            seen.old.port0 seen.old.port1 seen.old.port2 seen.old.rom_sha256 seen.old.rom_md5 seen.old.rom_filename
+            seen.old.fm2_version seen.old.emu_version seen.old.guid seen.old.rerecord_count seen.old.fourscore seen.old.microphone
+            seen.old.fds seen.old.new_ppu seen.old.savestate
+            seen.old.get_first seen.old.dot_offset in
+        let s_new = specs.mk_rnm_seen
+            seen.new.region seen.new.ram seen.new.alignment seen.new.ane_magic seen.new.lxa_magic seen.new.unexpected_dmc_reload seen.new.palette
+            seen.new.port0 seen.new.port1 seen.new.port2 seen.new.rom_sha256 seen.new.rom_md5 seen.new.rom_filename
+            seen.new.fm2_version seen.new.emu_version seen.new.guid seen.new.rerecord_count seen.new.fourscore seen.new.microphone
+            seen.new.fds seen.new.new_ppu seen.new.savestate
+            seen.new.get_first seen.new.dot_offset in
+        elim result [
+          Ok _ ↦ specs.rnm_header_step_ok h.old s_old key.now value.now h.new s_new
+        | Err _ ↦ specs.decode_rnm_header_line (specs.mk_rnm_header_state h.old s_old) key.now value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(key, "rom-sha256") {
+        mark_once(&mut seen.rom_sha256, key, line_no)?;
+        h.rom_sha256 = match sha256::from_hex(value) {
+            Some(d) => Some(d),
+            None => return Err(MovieError::at(line_no, "rom-sha256 must be 64 hex characters")),
+        };
+    } else if crate::str_eq(key, "rom-md5") {
+        mark_once(&mut seen.rom_md5, key, line_no)?;
+        h.rom_md5 = match md5::from_hex(value) {
+            Some(d) => Some(d),
+            None => return Err(MovieError::at(line_no, "rom-md5 must be 32 hex characters")),
+        };
+    } else if crate::str_eq(key, "rom-filename") {
+        mark_once(&mut seen.rom_filename, key, line_no)?;
+        h.rom_filename = Some(String::from(value));
+    } else if crate::str_eq(key, "region") {
+        mark_once(&mut seen.region, key, line_no)?;
+        h.region = parse_region(value, line_no)?;
+    } else if crate::str_eq(key, "power-on.ram") {
+        mark_once(&mut seen.ram, key, line_no)?;
+        h.power_on.ram = parse_ram_init(value, line_no)?;
+    } else if crate::str_eq(key, "power-on.alignment") {
+        mark_once(&mut seen.alignment, key, line_no)?;
+        h.power_on.alignment = parse_u8_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "power-on.ane-magic") {
+        mark_once(&mut seen.ane_magic, key, line_no)?;
+        h.power_on.ane_magic = match parse_hex_byte(value) {
+            Some(b) => b,
+            None => return Err(MovieError::at(line_no, "power-on.ane-magic must be 2 hex digits")),
+        };
+    } else if crate::str_eq(key, "power-on.lxa-magic") {
+        mark_once(&mut seen.lxa_magic, key, line_no)?;
+        h.power_on.lxa_magic = match parse_hex_byte(value) {
+            Some(b) => b,
+            None => return Err(MovieError::at(line_no, "power-on.lxa-magic must be 2 hex digits")),
+        };
+    } else if crate::str_eq(key, "power-on.unexpected-dmc-reload") {
+        mark_once(&mut seen.unexpected_dmc_reload, key, line_no)?;
+        h.power_on.unexpected_dmc_reload = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "power-on.palette") {
+        mark_once(&mut seen.palette, key, line_no)?;
+        h.power_on.palette = parse_power_on_palette(value, line_no)?;
+    } else if crate::str_eq(key, "port0") {
+        mark_once(&mut seen.port0, key, line_no)?;
+        h.ports[0] = parse_port_device(value, line_no)?;
+    } else if crate::str_eq(key, "port1") {
+        mark_once(&mut seen.port1, key, line_no)?;
+        h.ports[1] = parse_port_device(value, line_no)?;
+    } else if crate::str_eq(key, "port2") {
+        mark_once(&mut seen.port2, key, line_no)?;
+        h.expansion = parse_expansion_device(value, line_no)?;
+    } else if crate::str_eq(key, "power-on.get-first") {
+        mark_once(&mut seen.get_first, key, line_no)?;
+        h.power_on.get_first = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "power-on.dot-offset") {
+        mark_once(&mut seen.dot_offset, key, line_no)?;
+        h.power_on.dot_offset = parse_u8_field(value, line_no, key)?;
+    } else {
+        parse_header_meta(h, seen, key, value, line_no)?;
+    }
+    Ok(())
+}
+
+fn parse_header_meta(
+    h: &mut Header,
+    seen: &mut Seen,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), MovieError>
+/*    ensures sem {
+        let s_old = specs.mk_rnm_seen
+            seen.old.region seen.old.ram seen.old.alignment seen.old.ane_magic seen.old.lxa_magic seen.old.unexpected_dmc_reload seen.old.palette
+            seen.old.port0 seen.old.port1 seen.old.port2 seen.old.rom_sha256 seen.old.rom_md5 seen.old.rom_filename
+            seen.old.fm2_version seen.old.emu_version seen.old.guid seen.old.rerecord_count seen.old.fourscore seen.old.microphone
+            seen.old.fds seen.old.new_ppu seen.old.savestate
+            seen.old.get_first seen.old.dot_offset in
+        let s_new = specs.mk_rnm_seen
+            seen.new.region seen.new.ram seen.new.alignment seen.new.ane_magic seen.new.lxa_magic seen.new.unexpected_dmc_reload seen.new.palette
+            seen.new.port0 seen.new.port1 seen.new.port2 seen.new.rom_sha256 seen.new.rom_md5 seen.new.rom_filename
+            seen.new.fm2_version seen.new.emu_version seen.new.guid seen.new.rerecord_count seen.new.fourscore seen.new.microphone
+            seen.new.fds seen.new.new_ppu seen.new.savestate
+            seen.new.get_first seen.new.dot_offset in
+        elim result [
+          Ok _ ↦ specs.rnm_meta_step_ok h.old s_old key.now value.now h.new s_new
+        | Err _ ↦ specs.decode_rnm_header_meta (specs.mk_rnm_header_state h.old s_old) key.now value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(key, "fm2-version") {
+        mark_once(&mut seen.fm2_version, key, line_no)?;
+        h.version = parse_u32_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "emu-version") {
+        mark_once(&mut seen.emu_version, key, line_no)?;
+        h.emu_version = Some(parse_u32_field(value, line_no, key)?);
+    } else if crate::str_eq(key, "guid") {
+        mark_once(&mut seen.guid, key, line_no)?;
+        if value.is_empty() {
+            return Err(MovieError::at(line_no, "empty value for 'guid'"));
+        }
+        h.guid = Some(String::from(value));
+    } else if crate::str_eq(key, "rerecord-count") {
+        mark_once(&mut seen.rerecord_count, key, line_no)?;
+        h.rerecord_count = match parse_u64(value) {
+            Some(v) => v,
+            None => return Err(MovieError::at(line_no, "invalid integer for 'rerecord-count'")),
+        };
+    } else if crate::str_eq(key, "fourscore") {
+        mark_once(&mut seen.fourscore, key, line_no)?;
+        h.fourscore = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "microphone") {
+        mark_once(&mut seen.microphone, key, line_no)?;
+        h.microphone = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "fds") {
+        mark_once(&mut seen.fds, key, line_no)?;
+        h.fds = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "new-ppu") {
+        mark_once(&mut seen.new_ppu, key, line_no)?;
+        h.new_ppu = parse_bool_field(value, line_no, key)?;
+    } else if crate::str_eq(key, "savestate") {
+        mark_once(&mut seen.savestate, key, line_no)?;
+        h.savestate = Some(String::from(value));
+    } else if crate::str_eq(key, "comment") {
+        h.comments.push(String::from(value));
+    } else if crate::str_eq(key, "subtitle") {
+        h.subtitles.push(parse_subtitle(value, line_no)?);
+    } else if crate::str_eq(key, "extra") {
+        let (ex_key, ex_val) = split_first_space(value);
+        if ex_key.is_empty() {
+            return Err(MovieError::at(line_no, "extra header line requires a key"));
+        }
+        h.extras.push(ExtraHeader { key: String::from(ex_key), value: String::from(ex_val) });
+    } else {
+        return Err(MovieError::at(line_no, &format!("unknown RNM header key '{}'", key)));
+    }
+    Ok(())
+}
+
+fn mark_once(flag: &mut bool, key: &str, line_no: usize) -> Result<(), MovieError>
+/*    ensures sem {
+        elim result [
+          Ok _ ↦ (flag.old ≡ false) × (flag.new ≡ true)
+        | Err _ ↦ (flag.old ≡ true) × (flag.new ≡ true)
+        ]
+    }*/
+{
+    if *flag {
+        return Err(MovieError::at(line_no, &format!("duplicate RNM header key '{}'", key)));
+    }
+    *flag = true;
+    Ok(())
+}
+
+fn parse_region(value: &str, line_no: usize) -> Result<Region, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok r ↦ specs.decode_region value.now ≡ Some r
+        | Err _ ↦ specs.decode_region value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "ntsc") {
+        Ok(Region::Ntsc)
+    } else if crate::str_eq(value, "pal") {
+        Ok(Region::Pal)
+    } else if crate::str_eq(value, "dendy") {
+        Ok(Region::Dendy)
+    } else {
+        Err(MovieError::at(line_no, &format!("invalid region '{}' (expected ntsc, pal, or dendy)", value)))
+    }
+}
+
+fn parse_power_on_palette(value: &str, line_no: usize) -> Result<PowerOnPalette, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok p ↦ specs.decode_power_on_palette value.now ≡ Some p
+        | Err _ ↦ specs.decode_power_on_palette value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "zero") {
+        Ok(PowerOnPalette::Zero)
+    } else if crate::str_eq(value, "blargg-nes") {
+        Ok(PowerOnPalette::BlarggNes)
+    } else {
+        Err(MovieError::at(line_no, &format!("invalid power-on.palette '{}' (expected zero or blargg-nes)", value)))
+    }
+}
+
+fn parse_ram_init(value: &str, line_no: usize) -> Result<RamInit, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok r ↦ specs.decode_ram_init value.now ≡ Some r
+        | Err _ ↦ specs.decode_ram_init value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "stripes") {
+        return Ok(RamInit::Stripes);
+    }
+    if let Some(hex) = value.strip_prefix("fill:") {
+        match parse_hex_byte(hex) {
+            Some(b) => return Ok(RamInit::Fill(b)),
+            None => return Err(MovieError::at(line_no, "power-on.ram fill value must be 2 hex digits")),
+        }
+    }
+    Err(MovieError::at(line_no, "invalid power-on.ram (expected fill:XX or stripes)"))
+}
+
+fn format_port_device(dev: PortDevice) -> String
+/*    ensures sem { result ≡ specs.encode_port_device dev }*/
+{
+    match dev {
+        PortDevice::None => String::from("none"),
+        PortDevice::Gamepad => String::from("gamepad"),
+        PortDevice::Zapper => String::from("zapper"),
+        PortDevice::PowerPad => String::from("powerpad"),
+        PortDevice::Arkanoid => String::from("arkanoid"),
+        PortDevice::Other(id) => format!("other:{}", id),
+    }
+}
+
+fn parse_port_device(value: &str, line_no: usize) -> Result<PortDevice, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok d ↦ specs.decode_port_device value.now ≡ Some d
+        | Err _ ↦ specs.decode_port_device value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "none") {
+        Ok(PortDevice::None)
+    } else if crate::str_eq(value, "gamepad") {
+        Ok(PortDevice::Gamepad)
+    } else if crate::str_eq(value, "zapper") {
+        Ok(PortDevice::Zapper)
+    } else if crate::str_eq(value, "powerpad") {
+        Ok(PortDevice::PowerPad)
+    } else if crate::str_eq(value, "arkanoid") {
+        Ok(PortDevice::Arkanoid)
+    } else if let Some(num) = value.strip_prefix("other:") {
+        Ok(PortDevice::Other(parse_u32_field(num, line_no, "port other id")?))
+    } else {
+        Err(MovieError::at(line_no, &format!("invalid port device '{}'", value)))
+    }
+}
+
+fn format_expansion_device(dev: ExpansionDevice) -> String
+/*    ensures sem { result ≡ specs.encode_expansion_device dev }*/
+{
+    match dev {
+        ExpansionDevice::None => String::from("none"),
+        ExpansionDevice::Other(id) => format!("other:{}", id),
+    }
+}
+
+fn parse_expansion_device(value: &str, line_no: usize) -> Result<ExpansionDevice, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok d ↦ specs.decode_expansion_device value.now ≡ Some d
+        | Err _ ↦ specs.decode_expansion_device value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "none") {
+        Ok(ExpansionDevice::None)
+    } else if let Some(num) = value.strip_prefix("other:") {
+        Ok(ExpansionDevice::Other(parse_u32_field(num, line_no, "port2 other id")?))
+    } else {
+        Err(MovieError::at(line_no, &format!("invalid expansion device '{}'", value)))
+    }
+}
+
+fn parse_frame_line(movie: &mut Movie, rest: &str, line_no: usize) -> Result<(), MovieError>
+/*    ensures sem {
+        elim result [
+          Ok _ ↦ specs.decode_rnm_frame_line movie.old rest.now ≡ Some movie.new
+        | Err _ ↦ specs.decode_rnm_frame_line movie.old rest.now ≡ None
+        ]
+    }*/
+{
+    let parts = split_spaces_exact(rest, 3, line_no, "frame line must be: f <flags> <pad0> <pad1>")?;
+    let (reset, power, extra_commands) = parse_flags(parts[0], true, line_no)?;
+    let pad0 = parse_frame_pad(movie.header.ports[0], parts[1], movie.header.fourscore, line_no)?;
+    let pad1 = parse_frame_pad(movie.header.ports[1], parts[2], movie.header.fourscore, line_no)?;
+    movie.frames.push(Frame { pads: [pad0, pad1], reset, power, extra_commands });
+    Ok(())
+}
+
+fn parse_fraw_line(movie: &mut Movie, rest: &str, line_no: usize) -> Result<(), MovieError>
+/*    ensures sem {
+        elim result [
+          Ok _ ↦ specs.decode_rnm_fraw_line movie.old rest.now ≡ Some movie.new
+        | Err _ ↦ specs.decode_rnm_fraw_line movie.old rest.now ≡ None
+        ]
+    }*/
+{
+    let parts = split_spaces_exact(rest, 4, line_no, "fraw line must be: fraw <cmd> <p0> <p1> <p2>")?;
+    let cmd_val = parse_u8_field(parts[0], line_no, "fraw cmd")?;
+    let port0 = decode_b64_field(parts[1], line_no)?;
+    let port1 = decode_b64_field(parts[2], line_no)?;
+    let port2 = decode_b64_field(parts[3], line_no)?;
+    let frame_index = movie.frames.len();
+    movie.frames.push(Frame {
+        pads: [0, 0],
+        reset: (cmd_val & CMD_RESET) != 0,
+        power: (cmd_val & CMD_POWER) != 0,
+        extra_commands: cmd_val & !(CMD_RESET | CMD_POWER),
+    });
+    movie.raw_ports.push(RawPortFrame { frame: frame_index, port0, port1, port2 });
+    Ok(())
+}
+
+fn parse_event_line(rest: &str, line_no: usize) -> Result<CycleEvent, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok ev ↦ specs.decode_rnm_event_line rest.now ≡ Some ev
+        | Err _ ↦ specs.decode_rnm_event_line rest.now ≡ None
+        ]
+    }*/
+{
+    let parts = split_spaces_exact(rest, 4, line_no, "event line must be: e <cycle> <flags> <pad0> <pad1>")?;
+    let cycle = match parse_u64(parts[0]) {
+        Some(v) => v,
+        None => return Err(MovieError::at(line_no, "invalid cycle count in event line")),
+    };
+    let (reset, power, _) = parse_flags(parts[1], false, line_no)?;
+    let pad0 = parse_pad(parts[2], line_no)?;
+    let pad1 = parse_pad(parts[3], line_no)?;
+    Ok(CycleEvent { cycle, pads: [pad0, pad1], reset, power })
+}
+
+fn format_flags(reset: bool, power: bool, extra: u8) -> String
+/*    ensures sem { result ≡ specs.encode_flags reset power extra }*/
+{
+    let mut s = String::new();
+    if reset {
+        s.push('r');
+    }
+    if power {
+        s.push('p');
+    }
+    if extra != 0 {
+        s.push('+');
+        crate::push_hex_byte(&mut s, extra);
+    }
+    if s.is_empty() {
+        s.push('.');
+    }
+    s
+}
+
+fn parse_flags(text: &str, allow_extra: bool, line_no: usize) -> Result<(bool, bool, u8), MovieError>
+/*    ensures sem {
+        elim result [
+          Ok fl ↦ specs.decode_flags allow_extra text.now ≡ Some fl
+        | Err _ ↦ specs.decode_flags allow_extra text.now ≡ None
+        ]
+    }*/
+{
+    if text.is_empty() {
+        return Err(MovieError::at(line_no, "empty flags field"));
+    }
+    if crate::str_eq(text, ".") {
+        return Ok((false, false, 0));
+    }
+    let mut rest = text;
+    let mut reset = false;
+    let mut power = false;
+    if let Some(after) = rest.strip_prefix("r") {
+        reset = true;
+        rest = after;
+    }
+    if let Some(after) = rest.strip_prefix("p") {
+        power = true;
+        rest = after;
+    }
+    let mut extra: u8 = 0;
+    if !rest.is_empty() {
+        let hex = match rest.strip_prefix("+") {
+            Some(h) => h,
+            None => return Err(MovieError::at(line_no, "invalid flag character (expected '.', 'r', 'p', or '+XX')")),
+        };
+        if !allow_extra {
+            return Err(MovieError::at(line_no, "extra command bits not allowed on cycle event"));
+        }
+        extra = match parse_hex_byte(hex) {
+            Some(b) => {
+                if (b & (CMD_RESET | CMD_POWER)) != 0 || b == 0 {
+                    return Err(MovieError::at(line_no, "extra command byte must be non-zero with bits 0 and 1 clear"));
+                }
+                b
+            }
+            None => return Err(MovieError::at(line_no, "extra command byte must be 2 hex digits after '+'")),
+        };
+    }
+    Ok((reset, power, extra))
+}
+
+fn encode_port(device: PortDevice, pad: u8, fourscore: bool) -> String
+/*    ensures sem { result ≡ specs.encode_rnm_port device pad fourscore }*/
+{
+    if fourscore {
+        return format_pad(pad);
+    }
+    match device {
+        PortDevice::Gamepad => format_pad(pad),
+        _ => String::from("-"),
+    }
+}
+
+fn parse_frame_pad(device: PortDevice, text: &str, fourscore: bool, line_no: usize) -> Result<u8, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok p ↦ specs.decode_rnm_frame_pad device fourscore text.now ≡ Some p
+        | Err _ ↦ specs.decode_rnm_frame_pad device fourscore text.now ≡ None
+        ]
+    }*/
+{
+    if fourscore {
+        return parse_pad(text, line_no);
+    }
+    match device {
+        PortDevice::Gamepad => parse_pad(text, line_no),
+        _ => {
+            if crate::str_eq(text, "-") {
+                Ok(0)
+            } else {
+                Err(MovieError::at(line_no, "unplugged or non-gamepad port must use '-'"))
+            }
+        }
+    }
+}
+
+fn format_pad(pad: u8) -> String
+/*    ensures sem { result ≡ specs.encode_pad pad }*/
+{
+    let mut s = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if (pad & PAD_BITS[i]) != 0 {
+            s.push(PAD_CHARS[i] as char);
+        } else {
+            s.push('.');
+        }
+        i += 1;
+    }
+    s
+}
+
+fn parse_pad(field: &str, line_no: usize) -> Result<u8, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok p ↦ specs.decode_pad_strict field.now ≡ Some p
+        | Err _ ↦ specs.decode_pad_strict field.now ≡ None
+        ]
+    }*/
+{
+    let bytes = field.as_bytes();
+    if bytes.len() != 8 {
+        return Err(MovieError::at(line_no, "gamepad field must be exactly 8 characters (RLDUTSBA)"));
+    }
+    let mut pad: u8 = 0;
+    let mut i = 0;
+    while i < 8 {
+        let ch = bytes[i];
+        if ch == PAD_CHARS[i] {
+            pad |= PAD_BITS[i];
+        } else if ch != b'.' {
+            return Err(MovieError::at(line_no, "invalid character in RLDUTSBA gamepad field"));
+        }
+        i += 1;
+    }
+    Ok(pad)
+}
+
+fn encode_b64_field(value: &str) -> String
+/*    ensures sem { result ≡ specs.encode_b64_field value.now }*/
+{
+    if value.is_empty() {
+        String::from("-")
+    } else {
+        base64::encode(value.as_bytes())
+    }
+}
+
+fn decode_b64_field(field: &str, line_no: usize) -> Result<String, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok s ↦ specs.decode_b64_field field.now ≡ Some s
+        | Err _ ↦ specs.decode_b64_field field.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(field, "-") {
+        return Ok(String::new());
+    }
+    let bytes = match base64::decode(field) {
+        Ok(b) => b,
+        Err(_) => return Err(MovieError::at(line_no, "invalid base64 in fraw field")),
+    };
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MovieError::at(line_no, "fraw field is not valid UTF-8")),
+    }
+}
+
+fn split_first_space<'a>(line: &'a str) -> (&'a str, &'a str)
+/*    ensures sem { (result.0.now, result.1.now) ≡ specs.split_first_space_spec line.now }*/
+{
+    match line.split_once(" ") {
+        Some(parts) => parts,
+        None => (line, ""),
+    }
+}
+
+fn split_spaces_exact<'a>(text: &'a str, count: usize, line_no: usize, err: &str) -> Result<Vec<&'a str>, MovieError>
+/*    ensures { elim result [ Ok parts ↦ length parts ≡ count | Err _ ↦ ⊤ ] }*/
+/*    ensures sem {
+        elim result [
+          Ok parts ↦ specs.split_spaces_exact_spec count text.now ≡ Some (specs.str_bytes parts)
+        | Err _ ↦ specs.split_spaces_exact_spec count text.now ≡ None
+        ]
+    }*/
+{
+    if text.is_empty() {
+        return Err(MovieError::at(line_no, err));
+    }
+    let mut parts: Vec<&'a str> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.split_once(" ") {
+            Some((part, after)) => {
+                if part.is_empty() {
+                    return Err(MovieError::at(line_no, err));
+                }
+                parts.push(part);
+                rest = after;
+                if rest.is_empty() {
+                    return Err(MovieError::at(line_no, err));
+                }
+            }
+            None => {
+                parts.push(rest);
+                rest = "";
+            }
+        }
+    }
+    if parts.len() != count {
+        return Err(MovieError::at(line_no, err));
+    }
+    Ok(parts)
+}
+
+fn parse_subtitle(value: &str, line_no: usize) -> Result<Subtitle, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok s ↦ specs.decode_rnm_subtitle value.now ≡ Some s
+        | Err _ ↦ specs.decode_rnm_subtitle value.now ≡ None
+        ]
+    }*/
+{
+    let (frame_str, text) = split_first_space(value);
+    let frame = match parse_u64(frame_str) {
+        Some(v) => v,
+        None => return Err(MovieError::at(line_no, "invalid frame number in subtitle")),
+    };
+    Ok(Subtitle { frame, text: String::from(text) })
+}
+
+fn parse_u32_field(value: &str, line_no: usize, key: &str) -> Result<u32, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok v ↦ specs.decode_u32 value.now ≡ Some v
+        | Err _ ↦ specs.decode_u32 value.now ≡ None
+        ]
+    }*/
+{
+    match parse_u32(value) {
+        Some(v) => Ok(v),
+        None => Err(MovieError::at(line_no, &format!("invalid integer for '{}'", key))),
+    }
+}
+
+fn parse_u8_field(value: &str, line_no: usize, key: &str) -> Result<u8, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok v ↦ specs.decode_u8 value.now ≡ Some v
+        | Err _ ↦ specs.decode_u8 value.now ≡ None
+        ]
+    }*/
+{
+    match parse_u32(value) {
+        Some(v) => {
+            if v <= 0xFF {
+                Ok(v as u8)
+            } else {
+                Err(MovieError::at(line_no, &format!("value out of range (0..=255) for '{}'", key)))
+            }
+        }
+        None => Err(MovieError::at(line_no, &format!("invalid integer for '{}'", key))),
+    }
+}
+
+fn parse_bool_field(value: &str, line_no: usize, key: &str) -> Result<bool, MovieError>
+/*    ensures sem {
+        elim result [
+          Ok b ↦ specs.decode_bool_str value.now ≡ Some b
+        | Err _ ↦ specs.decode_bool_str value.now ≡ None
+        ]
+    }*/
+{
+    if crate::str_eq(value, "0") {
+        Ok(false)
+    } else if crate::str_eq(value, "1") {
+        Ok(true)
+    } else {
+        Err(MovieError::at(line_no, &format!("expected 0 or 1 for '{}'", key)))
+    }
+}
+
+fn parse_hex_byte(text: &str) -> Option<u8>
+/*    ensures sem { result ≡ specs.decode_hex_byte text.now }*/
+{
+    let bytes = text.as_bytes();
+    if bytes.len() != 2 {
+        return None;
+    }
+    let hi = hex_nibble(bytes[0])?;
+    let lo = hex_nibble(bytes[1])?;
+    Some((hi << 4) | lo)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8>
+/*    ensures { elim result [ Some v ↦ v < 16 | None ↦ ⊤ ] }*/
+/*    ensures sem { result ≡ specs.decode_hex_nibble byte }*/
+{
+    if byte >= b'0' && byte <= b'9' {
+        Some(byte - b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Some(byte - b'a' + 10)
+    } else if byte >= b'A' && byte <= b'F' {
+        Some(byte - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn contains_byte(bytes: &[u8], needle: u8) -> bool
+/*    ensures sem { result ≡ specs.contains_byte_spec needle bytes.now }*/
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
