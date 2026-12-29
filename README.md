@@ -41,4 +41,6 @@ The movie, controller exports and DAC samples encode the soundtrack. Never commi
     python -m unittest discover -s tests -v
     git ls-files
 
-See [credits and licensing](NOTICE.md).
+## License
+
+The project code is available under the [MIT License](LICENSE.txt). See [credits and licensing](NOTICE.md) for RatNES attribution and third-party rights.

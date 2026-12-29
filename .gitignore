@@ -3,6 +3,7 @@
 !/.gitattributes
 !/README.md
 !/NOTICE.md
+!/LICENSE.txt
 !/requirements.txt
 !/build.py
 !/src/
